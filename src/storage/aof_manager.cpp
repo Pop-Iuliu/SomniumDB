@@ -527,6 +527,7 @@ bool AOFManager::start_rewrite() {
     std::lock_guard lock(mutex_);
     if (rewrite_fd_ >= 0) return true;
     base_size_ = size_.load(); // orice incercare reseteaza baza (vezi rewrite_due)
+    torn_retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     publish_sizes();
     rewrite_fd_ = ::open("appendonly.aof.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (rewrite_fd_ < 0) {

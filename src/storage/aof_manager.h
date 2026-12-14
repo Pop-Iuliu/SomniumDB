@@ -99,7 +99,10 @@ public:
     // rescriere automata: AOF-ul s-a dublat fata de dimensiunea de dupa ultima
     // rescriere si a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES (implicit 64 MB).
     // Fiecare incercare reseteaza baza, deci un esec nu se reia la fiecare comanda.
+    // Un AOF rupt refuza scrierile pana la o rescriere, iar dimensiunea lui nu mai
+    // creste: el se rescrie oricum, cel mult o incercare pe secunda.
     bool rewrite_due() const {
+        if (torn_ && std::chrono::steady_clock::now() >= torn_retry_at_) return true;
         const uint64_t size = size_.load(std::memory_order_relaxed);
         return size >= rewrite_min_ && size >= 2 * base_size_.load(std::memory_order_relaxed);
     }
@@ -129,6 +132,7 @@ private:
     // o inregistrare partiala nu a putut fi taiata din fisier: append-ul ramane oprit
     // pana cand o rescriere inlocuieste fisierul (altfel replay-ul ar pierde ce urmeaza)
     bool torn_ = false;
+    std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
     std::atomic<uint64_t> size_{0};      // octetii fisierului curent
     std::atomic<uint64_t> base_size_{0}; // dimensiunea dupa ultima rescriere (sau la pornire)
