@@ -387,7 +387,11 @@ bool AOFManager::flush() {
             // ack-urile asteapta fdatasync-ul; lock-ul ramane prins intentionat. Un fdatasync
             // esuat nu se poate reincerca (Linux poate sa fi aruncat deja paginile murdare):
             // ca Redis, iesim, iar la repornire replay-ul arata exact ce a ajuns pe disc (D1)
-            if (!sync_locked(fd_)) _exit(1);
+            // (_exit nu goleste stdio: stdout redirectat intr-un fisier e bufferizat)
+            if (!sync_locked(fd_)) {
+                fflush(stdout);
+                _exit(1);
+            }
             break;
         case SyncPolicy::Everysec:
             // thread-ul dedicat sincronizeaza in afara acestui lock. Un fdatasync
