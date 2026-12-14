@@ -441,6 +441,13 @@ def sec20_auth_log(check):
         check("SEC-20: toate cele 90 de esecuri sunt numarate", wait_until(lambda: sum(logged()) == 90, 3), logged())
         check("SEC-20: ...in cel mult 2 linii de log", server_log(srv).count("[AUTH]") <= 2, logged())
 
+        # o parola rotita, reincercata pe o conexiune deja autentificata, nu o inchide
+        c = Client(srv)
+        c.cmd("AUTH", PW)
+        wrong = [c.cmd("AUTH", "nope")[0] for _ in range(3)]
+        check("SEC-24: ...dar nu una deja autentificata", wrong == ["err"] * 3 and c.cmd("PING") == ("ok", "PONG"), wrong)
+        c.close()
+
         # un argument mare, apoi restul comenzii octet cu octet: parserul reia, nu recopiaza
         c = Client(srv)
         c.cmd("AUTH", PW)
