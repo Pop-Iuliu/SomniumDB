@@ -332,6 +332,7 @@ bool AOFManager::append(const std::string& room_name, const std::vector<std::str
 }
 
 bool AOFManager::flush() {
+    retried_ = false;
     if (pending_.empty()) return true;
     if (torn_) return false; // nimic dupa o inregistrare rupta, pana la o rescriere
     const auto wait_t0 = std::chrono::steady_clock::now();

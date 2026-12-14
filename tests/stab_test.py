@@ -79,6 +79,15 @@ def sec_refused_writes(check):
         check("disc plin: RAM-ul neschimbat, citirile merg",
               c.cmd("GET", "k") == ("bulk", b"old") and c.cmd("EXISTS", "n") == ("int", 0)
               and c.cmd("TTL", "k") == ("int", -1))
+        def pipeline(*cmd):  # 20000 de comenzi deodata: raspunsurile si durata lor
+            start = time.time()
+            c.s.sendall(resp_cmd(*cmd) * 20000)
+            return [c.read_reply() for _ in range(20000)], time.time() - start
+        _, reads = pipeline("GET", "k")
+        replies, writes = pipeline("SET", "p", "v")
+        check("disc plin: un pipeline refuzat nu rescrie lotul la fiecare comanda",
+              all(r[1].startswith("MISCONF") for r in replies) and writes < 3 * reads + 0.02,
+              (round(reads, 3), round(writes, 3)))
         logged = open(os.path.join(srv.workdir, "server.0.log"), "rb").read().count(b"scriere esuata")
         check("disc plin: reincercarile nu umplu logul", logged == 1, logged)
         limit_file_size(srv, UNLIMITED)  # spatiul revine: prima scriere reincearca lotul ramas

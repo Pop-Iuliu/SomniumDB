@@ -72,8 +72,16 @@ public:
 
     // STAB-4 (D1): false = ultima scriere a esuat si lotul ei inca nu a ajuns in fisier.
     // Fiecare apel il reincearca; cat ramane false, comenzile de scriere se refuza
-    // inainte sa schimbe RAM-ul. Doar thread-ul de comenzi.
-    bool writable() { return (fd_ >= 0 && !torn_) || flush(); }
+    // inainte sa schimbe RAM-ul. Doar thread-ul de comenzi. Intre doua flush-uri ale
+    // buclei lotul se reincearca o singura data: un pipeline de scrieri refuzate nu
+    // il rescrie la fiecare comanda.
+    bool writable() {
+        if (fd_ >= 0 && !torn_) return true;
+        if (retried_) return false;
+        const bool ok = flush();
+        retried_ = true;
+        return ok;
+    }
 
     // Rescriere (si migrare v1/v2 -> v3): starea curenta se serializeaza intr-un
     // fisier temporar si se substituie atomic celui vechi. Esuarea in orice punct
@@ -132,6 +140,7 @@ private:
     // o inregistrare partiala nu a putut fi taiata din fisier: append-ul ramane oprit
     // pana cand o rescriere inlocuieste fisierul (altfel replay-ul ar pierde ce urmeaza)
     bool torn_ = false;
+    bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
     std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
     std::atomic<uint64_t> size_{0};      // octetii fisierului curent
