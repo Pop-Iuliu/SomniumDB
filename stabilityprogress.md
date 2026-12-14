@@ -24,7 +24,8 @@ A step-by-step plan for the stability and continuity problems found by stress-te
 | STAB-1 | Honour the memory budget during AOF replay | DONE (#45) |
 | STAB-2 | Compact cold storage automatically | DONE (#46) |
 | STAB-3 | Incremental expiry | DONE (#47) |
-| STAB-4 | Refuse writes the AOF cannot take (D1) | In review (branch `stab/stab-4-write-ahead`) |
+| STAB-4 | Refuse writes the AOF cannot take (D1) | DONE (#48) |
+| STAB-5 | Fixes from the STAB-4 and SEC hardening review | In review (branch `stab/stab-5-aof-fixes`) |
 
 ## Current state
 
@@ -113,6 +114,20 @@ Findings from stress-testing `main` at `b8d6f7b` (2026-10-16) on the Release and
 **Result:** a failed `flush()` keeps its batch and retries it on the next one. `AOFManager::writable()` is true while the last write succeeded, and otherwise retries the batch. The eight write commands are `Scope::Write` in the command table, and `execute_in_room` refuses them with `-MISCONF` before they touch RAM. Only the first failure is logged. `REPLFRONTIER` advances only after a successful flush. Under `always`, a failed `fdatasync` exits; that path has no test, because making `fdatasync` fail needs root. `sec_refused_writes`: with the file-size limit reached, all eight write commands get `-MISCONF` and RAM is unchanged; after the limit is lifted, the next write succeeds; after a restart, the kept batch is present and the refused writes are not. On `main`, every write returns `+OK` and the large `SET` is lost. Deep pipeline (`SET -c 50 -P 64`, 1M, Release, WSL, median of 5): 629,327 ops/s on `main`, 629,723 here.
 
 **Not in this step:** the batch in flight when the disk fills is still acknowledged before it reaches the file. Closing that gap means holding every reply until the next successful flush.
+
+## STAB-5: Fixes from the STAB-4 and SEC hardening review
+
+**Why:** a code review of `c88b90f` (STAB-4) and `2914a78` (SEC hardening) found these bugs. Each one is fixed in its own commit.
+
+| Bug | Fix | Test |
+| --- | --- | --- |
+| A torn AOF (partial write that `ftruncate` could not cut off) refused every write until a manual `REWRITEAOF`: the file stops growing, so `rewrite_due()` never fired | A torn AOF is due for a rewrite, at most one attempt a second | none: making `ftruncate` fail needs root |
+| Every refused write retried the whole kept batch (open, write, truncate, close) | `writable()` retries once between two flushes of the loop | `sec_refused_writes`: 20,000 pipelined refused `SET`s take at most 3x as long as 20,000 `GET`s (0.155 s against 0.034 s on `main`) |
+| With the AOF closed and no batch kept (failed open at startup or after a rewrite), a write passed the gate, got `+OK` and was lost. The retry path also appended to an empty file without the v3 header, and the next start guessed v2 | `flush()` opens a closed AOF even with an empty batch, through the same path as startup (`open_locked`, header included). The first error of a run is logged, including a failed open | `sec_aof_open_failure`: read-only AOF at startup |
+| `auth_failures` was never reset and counted on authenticated connections | Reset on a successful `AUTH`; count only before authentication | `sec20_auth_log` |
+| `_exit(1)` after a failed `fdatasync` dropped buffered `stdout` | `fflush(stdout)` first | none: needs root |
+
+**Not in this step:** `REPLFRONTIER` accepts any node id while there is room for `peer_count_ + 1` entries. One invented or misconfigured id fills the spare slot: the last real peer is then refused with `too many replication nodes`, and the invented id counts as heard, so the watermark can advance without that peer and its undelivered writes are later dropped as stale. `SOMNIUM_PEERS` carries no node ids, so the server cannot tell real peers from others. Fixing it needs ids in the peer list (for example `host:port@id`) or frontiers that expire; deferred.
 
 ## Decisions for the team
 

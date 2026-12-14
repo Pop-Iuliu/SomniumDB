@@ -72,8 +72,16 @@ public:
 
     // STAB-4 (D1): false = ultima scriere a esuat si lotul ei inca nu a ajuns in fisier.
     // Fiecare apel il reincearca; cat ramane false, comenzile de scriere se refuza
-    // inainte sa schimbe RAM-ul. Doar thread-ul de comenzi.
-    bool writable() { return (fd_ >= 0 && !torn_) || flush(); }
+    // inainte sa schimbe RAM-ul. Doar thread-ul de comenzi. Intre doua flush-uri ale
+    // buclei lotul se reincearca o singura data: un pipeline de scrieri refuzate nu
+    // il rescrie la fiecare comanda.
+    bool writable() {
+        if (fd_ >= 0 && !torn_) return true;
+        if (retried_) return false;
+        const bool ok = flush();
+        retried_ = true;
+        return ok;
+    }
 
     // Rescriere (si migrare v1/v2 -> v3): starea curenta se serializeaza intr-un
     // fisier temporar si se substituie atomic celui vechi. Esuarea in orice punct
@@ -99,7 +107,10 @@ public:
     // rescriere automata: AOF-ul s-a dublat fata de dimensiunea de dupa ultima
     // rescriere si a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES (implicit 64 MB).
     // Fiecare incercare reseteaza baza, deci un esec nu se reia la fiecare comanda.
+    // Un AOF rupt refuza scrierile pana la o rescriere, iar dimensiunea lui nu mai
+    // creste: el se rescrie oricum, cel mult o incercare pe secunda.
     bool rewrite_due() const {
+        if (torn_ && std::chrono::steady_clock::now() >= torn_retry_at_) return true;
         const uint64_t size = size_.load(std::memory_order_relaxed);
         return size >= rewrite_min_ && size >= 2 * base_size_.load(std::memory_order_relaxed);
     }
@@ -129,6 +140,9 @@ private:
     // o inregistrare partiala nu a putut fi taiata din fisier: append-ul ramane oprit
     // pana cand o rescriere inlocuieste fisierul (altfel replay-ul ar pierde ce urmeaza)
     bool torn_ = false;
+    bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
+    bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
+    std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
     std::atomic<uint64_t> size_{0};      // octetii fisierului curent
     std::atomic<uint64_t> base_size_{0}; // dimensiunea dupa ultima rescriere (sau la pornire)
@@ -147,4 +161,6 @@ private:
     void sync_worker();
     void stop_sync_worker();
     void abort_locked(); // elibereaza rewrite_fd_ + tmp; presupune mutex_ prins
+    bool open_locked();  // deschide fd_ (header v3 pe un fisier gol); presupune mutex_ prins
+    void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };

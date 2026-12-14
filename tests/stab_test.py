@@ -79,6 +79,15 @@ def sec_refused_writes(check):
         check("disc plin: RAM-ul neschimbat, citirile merg",
               c.cmd("GET", "k") == ("bulk", b"old") and c.cmd("EXISTS", "n") == ("int", 0)
               and c.cmd("TTL", "k") == ("int", -1))
+        def pipeline(*cmd):  # 20000 de comenzi deodata: raspunsurile si durata lor
+            start = time.time()
+            c.s.sendall(resp_cmd(*cmd) * 20000)
+            return [c.read_reply() for _ in range(20000)], time.time() - start
+        _, reads = pipeline("GET", "k")
+        replies, writes = pipeline("SET", "p", "v")
+        check("disc plin: un pipeline refuzat nu rescrie lotul la fiecare comanda",
+              all(r[1].startswith("MISCONF") for r in replies) and writes < 3 * reads + 0.02,
+              (round(reads, 3), round(writes, 3)))
         logged = open(os.path.join(srv.workdir, "server.0.log"), "rb").read().count(b"scriere esuata")
         check("disc plin: reincercarile nu umplu logul", logged == 1, logged)
         limit_file_size(srv, UNLIMITED)  # spatiul revine: prima scriere reincearca lotul ramas
@@ -91,6 +100,33 @@ def sec_refused_writes(check):
         check("restart: scrierea de dupa eliberare supravietuieste, cele refuzate nu exista",
               c.cmd("GET", "k") == ("bulk", b"new") and c.cmd("EXISTS", "n") == ("int", 0))
         c.close()
+    finally:
+        srv.cleanup()
+
+
+def sec_aof_open_failure(check):
+    # AOF-ul nu se poate deschide (aici: read-only la pornire). Fara lot ramas, scrierile
+    # treceau de poarta, primeau +OK si se pierdeau; acum deschiderea se reincearca
+    srv = Server(env_extra=ENV, keep_dir_on_retry=True)
+    aof = os.path.join(srv.workdir, "appendonly.aof")
+    try:
+        open(aof, "wb").close()
+        os.chmod(aof, 0o400)
+        srv.start()
+        c = Client(srv)
+        reply = c.cmd("SET", "k", "lost")
+        check("AOF inaccesibil: scrierea refuzata cu -MISCONF", reply[0] == "err" and reply[1].startswith("MISCONF"), reply)
+        check("AOF inaccesibil: RAM-ul neschimbat", c.cmd("EXISTS", "k") == ("int", 0))
+        os.chmod(aof, 0o600)
+        check("AOF accesibil: scrierile sunt acceptate", c.cmd("SET", "k", "kept") == ("ok", "OK"))
+        c.close()
+
+        srv.restart()
+        c = Client(srv)
+        check("restart: scrierea acceptata supravietuieste", c.cmd("GET", "k") == ("bulk", b"kept"))
+        c.close()
+        log = open(os.path.join(srv.workdir, "server.0.log"), "rb").read()
+        check("restart: AOF cu header v3, fara format ghicit", b"format: v3" in log, log[-400:])
     finally:
         srv.cleanup()
 
@@ -422,7 +458,7 @@ def sec_accept_backoff(check):
 
 def main():
     fails = []
-    for sec in (sec_torn_aof, sec_refused_writes, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
+    for sec in (sec_torn_aof, sec_refused_writes, sec_aof_open_failure, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
                 sec_cold_autocompact_failure, sec_incremental_expiry, sec_replication_misaligned_offset,
                 sec_fd_limit, sec_accept_backoff):
         run_with_retry(sec, fails)
