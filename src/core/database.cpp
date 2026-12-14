@@ -40,7 +40,7 @@ Database::Database(const Config& cfg)
 
     // 3) abia acum deschidem append-ul; fisier nou primeste header v3
     if (!aof.open_file()) {
-        fprintf(stderr, "AOF: serverul ruleaza FARA persistenta (deschiderea a esuat)!\n");
+        fprintf(stderr, "AOF: deschiderea a esuat; scrierile sunt refuzate pana cand reuseste\n");
     }
     frontier_ = clock_.next(get_current_time_ms(), 0); // tot istoricul redat e deja in AOF
 }

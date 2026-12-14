@@ -266,49 +266,52 @@ void AOFManager::sync_worker() {
     }
 }
 
-bool AOFManager::open_file() {
-    std::lock_guard lock(mutex_);
-    if (fd_ >= 0) return true;
+// prima eroare dintr-un sir se logheaza; fiecare reincercare ar fi o linie
+void AOFManager::report_locked(const char* what) {
+    if (failure_logged_) return;
+    failure_logged_ = true;
+    fprintf(stderr, "AOF: %s: %s (scrierile sunt refuzate pana cand reuseste)\n", what, strerror(errno));
+}
 
+// Deschide appendonly.aof. Un fisier gol primeste headerul v3, ca deschiderile viitoare
+// (si o redeschidere dupa o eroare) sa nu mai ghiceasca nimic din continut.
+bool AOFManager::open_locked() {
     fd_ = ::open(kAofPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd_ < 0) {
         healthy_ = false;
-        fprintf(stderr, "AOF: nu pot deschide %s: %s\n", kAofPath, strerror(errno));
+        report_locked("nu pot deschide appendonly.aof");
         return false;
     }
+    bump_generation_locked();
 
     struct stat sb{};
-    const bool has_size = ::fstat(fd_, &sb) == 0;
-    bump_generation_locked();
-    // fisier nou: header de format, ca deschiderile viitoare sa nu mai
-    // ghiceasca nimic din continut
-    if (has_size && sb.st_size == 0) {
+    if (::fstat(fd_, &sb) != 0 || sb.st_size != 0) return true;
+    size_ = sizeof(kAofHeader) - 1;
+    if (!fsutil::write_all(fd_, kAofHeader, sizeof(kAofHeader) - 1) || !sync_locked(fd_)) {
+        healthy_ = false;
+        report_locked("nu pot scrie headerul v3");
+        if (::ftruncate(fd_, 0) != 0) { // un header partial ar face fisierul ilizibil la replay
+            fprintf(stderr, "AOF: headerul partial nu poate fi sters: %s\n", strerror(errno));
+        }
+        ::close(fd_);
+        fd_ = -1;
         size_ = 0;
-        if (!fsutil::write_all(fd_, kAofHeader, sizeof(kAofHeader) - 1)) {
-            fprintf(stderr, "AOF: nu pot scrie headerul v3\n");
-            healthy_ = false;
-            if (::ftruncate(fd_, 0) != 0) { // un header partial ar face fisierul ilizibil la replay
-                fprintf(stderr, "AOF: headerul partial nu poate fi sters: %s\n", strerror(errno));
-            }
-            ::close(fd_);
-            fd_ = -1;
-            return false;
-        }
-        size_ = sizeof(kAofHeader) - 1;
-        if (!sync_locked(fd_)) {
-            fprintf(stderr, "AOF: nu pot scrie headerul v3\n");
-            ::close(fd_);
-            fd_ = -1;
-            return false;
-        }
-        fsutil::sync_dir();
-        publish_sync_locked();
-    } else {
-        // continutul deja pe disc e baza; coada pierduta la crash e contractul everysec
-        size_ = has_size && sb.st_size > 0 ? static_cast<uint64_t>(sb.st_size) : 0;
-        synced_ = size_.load(std::memory_order_relaxed);
-        publish_sync_locked();
+        return false;
     }
+    fsutil::sync_dir();
+    return true;
+}
+
+bool AOFManager::open_file() {
+    std::lock_guard lock(mutex_);
+    if (fd_ >= 0) return true;
+    if (!open_locked()) return false;
+
+    // continutul deja pe disc e baza; coada pierduta la crash e contractul everysec
+    struct stat sb{};
+    size_ = ::fstat(fd_, &sb) == 0 ? static_cast<uint64_t>(sb.st_size) : 0;
+    synced_ = size_.load(std::memory_order_relaxed);
+    publish_sync_locked();
 
     // ca Redis: dimensiunea de la pornire e baza pentru rescrierea automata
     base_size_ = size_.load();
@@ -333,7 +336,8 @@ bool AOFManager::append(const std::string& room_name, const std::vector<std::str
 
 bool AOFManager::flush() {
     retried_ = false;
-    if (pending_.empty()) return true;
+    // fara fisier deschis, si un lot gol incearca deschiderea: writable() se bazeaza pe ea
+    if (pending_.empty() && fd_ >= 0) return true;
     if (torn_) return false; // nimic dupa o inregistrare rupta, pana la o rescriere
     const auto wait_t0 = std::chrono::steady_clock::now();
     std::lock_guard lock(mutex_);
@@ -342,16 +346,10 @@ bool AOFManager::flush() {
     // thread-ul de sync doarme fara termen doar cat nu are nimic de sincronizat: numai
     // atunci are nevoie de semnal (altfel fiecare flush l-ar trezi degeaba)
     const bool sync_idle = fd_ < 0 || size_.load(std::memory_order_relaxed) <= synced_;
-    const bool retry = fd_ < 0; // reincercarile nu se mai logheaza: fiecare scriere refuzata e una
 
     if (fd_ < 0) {
-        fd_ = ::open(kAofPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (fd_ < 0) {
-            healthy_ = false;
-            return false;
-        }
-        bump_generation_locked();
-        synced_ = 0;
+        if (!open_locked()) return false;
+        synced_ = 0; // ce a scris fd-ul vechi poate sa nu fi ajuns pe disc
         healthy_ = true;
     }
 
@@ -359,10 +357,7 @@ bool AOFManager::flush() {
     const size_t bytes = pending_.size();
     if (!fsutil::write_all(fd_, pending_.data(), bytes, &written)) {
         healthy_ = false;
-        if (!retry) {
-            fprintf(stderr, "AOF: scriere esuata: %s (lotul se reincearca; scrierile noi sunt refuzate)\n",
-                    strerror(errno));
-        }
+        report_locked("scriere esuata");
         // o scriere partiala (ENOSPC, EFBIG) lasa o inregistrare rupta: replay-ul ar lua tot
         // ce se adauga dupa ea drept coada incompleta si ar trunchia-o. Taiem acum tot ce a
         // scris acest flush (O_APPEND: a inceput la capatul fisierului, deci sunt ultimii
@@ -380,6 +375,7 @@ bool AOFManager::flush() {
         publish_sync_locked();
         return false;
     }
+    failure_logged_ = false;
     pending_.clear();
     if (pending_.capacity() > 4 * kFlushBytes) pending_.shrink_to_fit(); // o valoare uriasa nu ramane alocata
     size_.fetch_add(bytes, std::memory_order_relaxed);

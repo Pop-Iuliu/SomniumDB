@@ -141,6 +141,7 @@ private:
     // pana cand o rescriere inlocuieste fisierul (altfel replay-ul ar pierde ce urmeaza)
     bool torn_ = false;
     bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
+    bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
     std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
     std::atomic<uint64_t> size_{0};      // octetii fisierului curent
@@ -160,4 +161,6 @@ private:
     void sync_worker();
     void stop_sync_worker();
     void abort_locked(); // elibereaza rewrite_fd_ + tmp; presupune mutex_ prins
+    bool open_locked();  // deschide fd_ (header v3 pe un fisier gol); presupune mutex_ prins
+    void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };
