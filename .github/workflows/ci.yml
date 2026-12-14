@@ -59,6 +59,7 @@ jobs:
 
   tsan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15 # dureaza ~1 min; un apt-get blocat a tinut-o 9 min, fara limita ar fi 6 ore
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
