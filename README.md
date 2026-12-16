@@ -9,7 +9,7 @@
 **SomniumDB** is a high-performance in-memory key-value store built in C++, inspired by the Redis architecture. It is engineered from the ground up to maximize throughput (**140,000+ unpipelined GET ops/s**, see Benchmarks) and minimize latency by leveraging:
 
 * **Kernel-level asynchronous I/O** via Linux `io_uring`.
-* **Zero-fragmentation memory management** with a custom C++ compliant pool allocator.
+* **Pooled record allocation** with a custom fixed-size pool allocator.
 * **Cold storage tiering** with an exact `(room, key)` index, LFU eviction via CountMinSketch, and online compaction.
 * **Fine-grained concurrency control** to eliminate lock contention under heavy multi-threaded workloads.
 
@@ -19,14 +19,11 @@
 
 ### Asynchronous I/O (`io_uring`)
 
-Utilizes Linux's state-of-the-art I/O subsystem (`io_uring`) to process network sockets and disk operations asynchronously. By utilizing Submission and Completion queues shared directly with the kernel, it completely eliminates syscall overhead and context switching inherent in traditional `epoll`/`select` event loops.
+The network event loop runs on Linux `io_uring`: socket readiness, new connections and cross-thread wake-ups (an `eventfd`) complete through Submission and Completion queues shared with the kernel, so one `io_uring_submit_and_wait` call replaces many of the syscalls of an `epoll` loop. Disk I/O does not go through `io_uring`: the AOF uses plain `write()` and `fdatasync` (see [Group commit](#group-commit)).
 
-### Custom C++ Compliant Pool Allocator
+### Pool Allocator
 
-A high-speed memory allocator fully conforming to `std::allocator_traits`.
-
-* **STL Compatibility:** Works seamlessly with standard STL containers (`std::vector`, `std::unordered_map`, etc.).
-* **Performance:** Eliminates heap fragmentation and avoids expensive global locks from system `malloc`/`free`.
+Records are allocated from a fixed-size pool (`PoolAllocator<Record, 1024>`): blocks of 1024 slots are carved once and reused through a free list, so creating and deleting keys does not hit `malloc`/`free` for every record. The pool is guarded by its own mutex; requests for more than one object fall back to `operator new`.
 
 ### Rooms: Partitions With a RAM Budget
 
@@ -72,10 +69,11 @@ An embedded HTTP metrics server runs on `127.0.0.1:9090` (`/metrics`; the addres
 | `AUTH [default] password` | Authenticate the connection when `SOMNIUM_PASSWORD` is set; until then only `AUTH`, `HELLO` and `QUIT` are accepted, and a connection that has not authenticated within 10 seconds is closed |
 | `HELLO [2\|3 [AUTH user pass] [SETNAME name]]` | Protocol negotiation (and authentication in the same step); `HELLO 3` switches the connection to RESP3 (nulls, maps, Pub/Sub pushes, normal commands while subscribed) |
 | `INFO`, `SAVE` | Server status, persistence health |
+| `COMMAND` | Replies with an empty array, so clients that probe it at connect time work |
 
 Commands can be sent as RESP arrays or inline (one line split on spaces, with `"..."` and `'...'` quoting as in `redis-cli`, e.g. from `telnet`), so `redis-cli` and `redis-benchmark` work unmodified, in RESP2 or RESP3.
 
-Environment: `REDIS_PORT`, `SOMNIUM_BIND` (IPv4 address to listen on, default `127.0.0.1`; refuses to start on a non-loopback address without a password), `SOMNIUM_PASSWORD` (require `AUTH` from every client; replication peers send it too, so all nodes of a cluster share one password. Like Redis `requirepass`, an authenticated client is fully trusted, including with replication and admin commands), `SOMNIUM_TLS_CERT` and `SOMNIUM_TLS_KEY` (PEM certificate and key; together they make the client port TLS-only and encrypt replication, see [Encrypted transport](#encrypted-transport)), `SOMNIUM_MAXCLIENTS` (maximum simultaneous connections, default 10,000; extra connections get `-ERR max number of clients reached` and are closed. At startup the soft open-file limit is raised to fit it plus the server's own files; if the hard limit (`ulimit -Hn`) is too low, the value is lowered and a warning is printed), `SOMNIUM_MAX_CLIENT_BUFFERS` (bytes all connections may hold in input and output buffers together, default 1 GB; a client whose read or reply would go over it is disconnected. Size it to the host's RAM: each client is also capped at 128 MB of input and 32 MB of pending output), `SOMNIUM_AOF_SYNC` (`always`/`everysec`/`no`), `SOMNIUM_AOF_SYNC_INTERVAL_MS` (everysec target interval, default 1000; a dedicated thread fsyncs outside the append lock, so a slow snapshot cannot postpone it. This is not a strict one-second power-loss window: if `fdatasync` overruns, `INFO` and `/metrics` show sync age, pending bytes and overrun count), `SOMNIUM_AOF_SYNC_DELAY_MS` and `SOMNIUM_SNAPSHOT_DELAY_MS` (test-only delays, default 0), `SOMNIUM_MAX_ROOMS` (maximum number of known rooms, default 10,000; a new name beyond it gets `-ERR too many rooms`, existing rooms are unaffected), `SOMNIUM_MAX_KEYS` (keys per room before eviction, default 1,000,000), `SOMNIUM_MAXMEMORY` (global budget in bytes for resident keys and values, estimated; default unlimited), `SOMNIUM_AOF_REWRITE_MIN_BYTES` (the AOF is rewritten automatically once it doubles past this size, default 64 MB), `SOMNIUM_NODE_ID` (CRDT node id of local writes, default 1), `SOMNIUM_PEERS` (`host:port,...`: replicate local writes and deletes to these nodes as batched CRDT merges, one thread per peer, assuming a symmetric peer list; delete markers are garbage-collected once every peer's frontier has passed them; per-peer phi and lag appear in `INFO` and `/metrics`), `SOMNIUM_MAX_CLOCK_OFFSET_MS` (reject merges whose timestamp is further in the future, default 10 minutes), `SOMNIUM_METRICS_BIND` (IPv4 address of the metrics exporter, default `127.0.0.1`), `SOMNIUM_NO_METRICS`, `SOMNIUM_CLOCK_OFFSET_MS` (shifts the clock, used by expiry tests).
+Environment: `REDIS_PORT`, `SOMNIUM_BIND` (IPv4 address to listen on, default `127.0.0.1`; refuses to start on a non-loopback address without a password), `SOMNIUM_PASSWORD` (require `AUTH` from every client; replication peers send it too, so all nodes of a cluster share one password. Like Redis `requirepass`, an authenticated client is fully trusted, including with replication and admin commands), `SOMNIUM_TLS_CERT` and `SOMNIUM_TLS_KEY` (PEM certificate and key; together they make the client port TLS-only and encrypt replication, see [Encrypted transport](#encrypted-transport)), `SOMNIUM_MAXCLIENTS` (maximum simultaneous connections, default 10,000; extra connections get `-ERR max number of clients reached` and are closed. At startup the soft open-file limit is raised to fit it plus the server's own files; if the hard limit (`ulimit -Hn`) is too low, the value is lowered and a warning is printed), `SOMNIUM_MAX_CLIENT_BUFFERS` (bytes all connections may hold in input and output buffers together, default 1 GB; a client whose read or reply would go over it is disconnected. Size it to the host's RAM: each client is also capped at 128 MB of input and 32 MB of pending output, and at 16 KB of each until it authenticates), `SOMNIUM_AOF_SYNC` (`always`/`everysec`/`no`), `SOMNIUM_AOF_SYNC_INTERVAL_MS` (everysec target interval, default 1000; a dedicated thread fsyncs outside the append lock, so a slow snapshot cannot postpone it. This is not a strict one-second power-loss window: if `fdatasync` overruns, `INFO` and `/metrics` show sync age, pending bytes and overrun count), `SOMNIUM_AOF_SYNC_DELAY_MS` and `SOMNIUM_SNAPSHOT_DELAY_MS` (test-only delays, default 0), `SOMNIUM_MAX_ROOMS` (maximum number of known rooms, default 10,000; a new name beyond it gets `-ERR too many rooms`, existing rooms are unaffected), `SOMNIUM_MAX_KEYS` (keys per room before eviction, default 1,000,000), `SOMNIUM_MAXMEMORY` (global budget in bytes for resident keys and values, estimated; default unlimited), `SOMNIUM_AOF_REWRITE_MIN_BYTES` (the AOF is rewritten automatically once it doubles past this size, default 64 MB), `SOMNIUM_NODE_ID` (CRDT node id of local writes, default 1), `SOMNIUM_PEERS` (`host:port,...`: replicate local writes and deletes to these nodes as batched CRDT merges, one thread per peer, assuming a symmetric peer list; delete markers are garbage-collected once every peer's frontier has passed them; per-peer phi and lag appear in `INFO` and `/metrics`), `SOMNIUM_MAX_CLOCK_OFFSET_MS` (reject merges whose timestamp is further in the future, default 10 minutes), `SOMNIUM_METRICS_BIND` (IPv4 address of the metrics exporter, default `127.0.0.1`), `SOMNIUM_NO_METRICS`, `SOMNIUM_CLOCK_OFFSET_MS` (shifts the clock, used by expiry tests), `SOMNIUM_TRACE_FD` (debugging: trace the traffic of one client fd, or `-2` for everything).
 
 Data files (`appendonly.aof`, `room_*.bin`, `cold.bin`, replication offsets) are created readable by the server's user only. Files created by older versions keep their mode: run `chmod 600` on them once after upgrading.
 
@@ -121,8 +119,9 @@ docker-compose up -d
 
 | Service | Endpoint / URL | Description |
 | --- | --- | --- |
-| **Metrics Endpoint** | `http://localhost:9090/metrics` | Raw Prometheus exposition format |
-| **Grafana Dashboard** | `http://localhost:3000` | Real-time OPS, memory pools, and `io_uring` queues |
+| **Metrics Endpoint** | `http://<SOMNIUM_METRICS_BIND>:9090/metrics` | Raw Prometheus exposition format (`db_*` metrics: keys, commands, cold storage, AOF sync, replication) |
+| **Prometheus** | `http://localhost:9091` | Scrapes the exporter every 2 seconds |
+| **Grafana** | `http://localhost:3000` | No dashboard is provisioned: add Prometheus (`http://prometheus:9090`) as a data source and build panels from the `db_*` metrics |
 
 ---
 
@@ -132,9 +131,9 @@ docker-compose up -d
 
 Ensure your system meets the following requirements:
 
-* **OS:** Linux Kernel 5.1+ (required for native `io_uring` support)
+* **OS:** Linux Kernel 5.5+ (`io_uring` with accept support)
 * **Compiler:** C++20 compliant compiler (GCC 10+ or Clang 10+)
-* **Build Tools:** CMake 3.10+
+* **Build Tools:** CMake 3.20+
 * **Libraries:** `liburing` and OpenSSL 3 (`sudo apt install liburing-dev libssl-dev` on Debian/Ubuntu)
 
 ### Build Instructions
@@ -143,7 +142,7 @@ The build configuration automatically applies aggressive compiler optimizations 
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/username/SomniumDB.git
+git clone https://github.com/Pop-Iuliu/SomniumDB.git
 cd SomniumDB
 
 # 2. Create and enter build directory
@@ -153,8 +152,8 @@ mkdir -p build && cd build
 cmake -DCMAKE_BUILD_TYPE=Release ..
 make -j$(nproc)
 
-# 4. Launch the server
-./Somnium
+# 4. Launch the server (the CMake target is named Redis)
+./Redis
 
 ```
 
@@ -290,7 +289,7 @@ Both servers passed an independent verification probe: 10,000 unique keys writte
 ### Interpretation
 
 * **Unpipelined GET wins by ~1.8x.** The `io_uring` poll-read-write loop has less per-request overhead than Redis's epoll path on this kernel (6.8) and hardware.
-* **SET is no longer taxed.** With the AOF write reduced to one syscall per record and durability fsyncs running on a dedicated thread (policy `everysec`), SET outperforms Redis unpipelined and reaches pipelined parity. The target interval is one second; a stalled disk can stretch the unsynced window, which `/metrics` reports instead of hiding. Choose `SOMNIUM_AOF_SYNC=always` when durability must cover power loss on every acknowledged write (throughput drops accordingly); `no` for maximum speed when only crash-safety against process death is needed.
+* **SET is no longer taxed.** With the AOF write reduced to one syscall per record and durability fsyncs running on a dedicated thread (policy `everysec`), SET outperforms Redis with 50 clients and reaches pipelined parity; with a single client it is still 13% behind. The target interval is one second; a stalled disk can stretch the unsynced window, which `/metrics` reports instead of hiding. Choose `SOMNIUM_AOF_SYNC=always` when durability must cover power loss on every acknowledged write (throughput drops accordingly); `no` for maximum speed when only crash-safety against process death is needed.
 * **Deep pipelines were held back by persistence, not by parsing.** The ~2x gap in the first table was one `write()` and one wake-up of the fsync thread per command, plus one wake-up of the client per reply batch. [Group commit](#group-commit) removes all three. What remains against a Redis without persistence is the AOF write itself and the key lookup in `std::unordered_map`, about a quarter of the command thread's CPU.
 * **Memory is +29% per key**, coming from per-record CRDT metadata and pool slack.
 
