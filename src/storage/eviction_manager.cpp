@@ -112,10 +112,8 @@ std::optional<Record> EvictionManager::take(const std::string& room_name, const 
     const ColdRef ref = it->second;
     std::string raw(ref.len, '\0');
     if (!fsutil::pread_all(fd, raw.data(), raw.size(), static_cast<off_t>(ref.off))) {
-        // ponytail: o eroare de citire raporteaza cheia ca absenta; intrarea
-        // ramane in index ca datele sa nu se piarda
         fprintf(stderr, "Cold storage: citire esuata: %s\n", strerror(errno));
-        return std::nullopt;
+        throw ReadError{};
     }
 
     room_it->second.erase(it);

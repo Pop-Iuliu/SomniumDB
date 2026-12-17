@@ -37,8 +37,13 @@ public:
     // (SOMNIUM_MAXMEMORY); o scriere esuata lasa inregistrarea in RAM
     void evict_despised_keys(Room& room, PoolAllocator<Record, 1024>& pool);
 
+    // o citire esuata din cold storage: cheia exista, dar valoarea ei nu poate fi citita
+    struct ReadError {};
+
     // scoate cheia din cold storage (apelantul o muta in RAM);
-    // nullopt = absenta, distinct de o valoare goala
+    // nullopt = absenta, distinct de o valoare goala. O citire esuata arunca
+    // ReadError si lasa cheia in index: un raspuns "absenta" ar lasa o comanda
+    // sa o suprascrie sau sa raporteze 0 sters, iar valoarea veche ar reveni mai tarziu
     std::optional<Record> take(const std::string& room_name, const std::string& key);
 
     // rescrie doar inregistrarile vii si neexpirate; fisierul si indexul nou se

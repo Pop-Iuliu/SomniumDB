@@ -17,7 +17,14 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
     std::lock_guard room_lock(room->room_mutex);
     if (const char* err = activate(*room)) return err;
 
-    const std::string reply = cmd.run(*this, {call.client_fd, call.command, call.args, call.room_name, room.get()});
+    std::string reply;
+    try {
+        reply = cmd.run(*this, {call.client_fd, call.command, call.args, call.room_name, room.get()});
+    } catch (const EvictionManager::ReadError&) {
+        // handler-ul s-a oprit la lookup, inainte sa schimbe cheia sau sa scrie in AOF
+        // ponytail: cheile de dinainte ale unei comenzi multi-cheie raman schimbate
+        reply = "-ERR cold storage read error\r\n";
+    }
 
     // evictare o singura data, dupa comanda: acopera scrierile, dar si cheile
     // reincarcate din cold storage de citiri (raspunsul e deja construit)
