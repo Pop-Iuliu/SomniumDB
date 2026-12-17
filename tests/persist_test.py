@@ -165,15 +165,17 @@ ROOT = os.geteuid() == 0  # root ignora permisiunile: acele cazuri nu se pot pro
 
 
 def refused(srv):
-    """Porneste binarul in directorul serverului; True daca iese singur cu eroare."""
+    """Porneste binarul in directorul serverului; True daca refuza pornirea din cauza AOF-ului."""
+    srv.wait_port_free()  # altfel un bind esuat arata tot ca un refuz
     env = dict(os.environ, REDIS_PORT=str(srv.port), SOMNIUM_NO_METRICS="1")
-    p = subprocess.Popen([srv.bin], cwd=srv.workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([srv.bin], cwd=srv.workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        return p.wait(timeout=5) != 0
+        out = p.communicate(timeout=5)[0]
     except subprocess.TimeoutExpired:
         p.send_signal(signal.SIGKILL)
-        p.wait()
+        p.communicate()
         return False
+    return p.returncode != 0 and b"pornirea e refuzata" in out
 
 
 def sec_unreadable_aof(check):
