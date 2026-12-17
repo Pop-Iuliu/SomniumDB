@@ -165,6 +165,7 @@ void Database::apply_record(const AofRecord& rec, const std::string& command, Ro
         r->expire_at = rec.expire_at;
         r->timestamp_ms = hlc::normalize(ts);
         r->node_id = static_cast<uint32_t>(node);
+        clear_tomb(rec.room, key); // ca live: altfel rescrierea pune DEL-ul vechi dupa valoare
         clock_.observe(r->timestamp_ms); // dupa restart, scrierile locale depasesc istoricul
     };
 
