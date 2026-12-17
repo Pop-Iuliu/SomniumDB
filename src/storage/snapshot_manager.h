@@ -13,11 +13,11 @@
 // Fisierele v1 (fara magic) aveau doar: num_records, klen, key, vlen, value, expire_at.
 class SnapshotManager {
 public:
-    // true = continut restaurat. Snapshot-ul e citit intr-o stare temporara;
-    // inregistrarile vechi sunt eliberate doar dupa o incarcare completa si
-    // valida. Un snapshot corupt NU se sterge: e redenumit .corrupt.<ts> ca
-    // sa ramana pentru diagnostic.
-    static bool wakeup_room(Room& room, PoolAllocator<Record, 1024>& pool);
+    enum class Wake { Loaded, Missing, Unreadable };
+    // Snapshot-ul e citit intr-o stare temporara; camera e atinsa doar dupa o
+    // incarcare completa si valida. Un fisier ilizibil sau corupt ramane pe loc,
+    // neatins; apelantul decide si scrie in log.
+    static Wake wakeup_room(Room& room, PoolAllocator<Record, 1024>& pool);
 
     // true doar pentru un fisier REGULAR de snapshot (stat ieftin, nu citeste datele)
     static bool has_snapshot(const std::string& room_name);

@@ -43,6 +43,7 @@ private:
     static constexpr size_t MAX_ACTIVE_ROOMS = 3;
     static constexpr const char* ROOMS_FULL =
         "-ERR ROOMS FULL: active room budget reached, ROOM.HIBERNATE one or wait\r\n";
+    static constexpr const char* SNAPSHOT_UNREADABLE = "-ERR room snapshot unreadable\r\n";
     static constexpr const char* MISCONF =
         "-MISCONF Errors writing to the AOF file, write commands are refused until it can be written\r\n";
     static constexpr long long ROOM_IDLE_MS = 10000;
@@ -71,10 +72,11 @@ private:
     // nullptr doar daca camera nu exista si create == false
     std::shared_ptr<Room> find_room(const std::string& name, bool create);
 
-    // ambele presupun room_mutex prins. activate: false = buget plin (bypass
-    // la recovery: redarea nu pierde camere din cauza bugetului).
+    // ambele presupun room_mutex prins. activate: nullptr = camera activa, altfel
+    // eroarea RESP (buget plin, snapshot ilizibil). La recovery bugetul nu conteaza
+    // si un snapshot ilizibil e sarit: redarea nu pierde mutatii, AOF-ul le are pe toate.
     // hibernate: false = snapshot esuat, camera ramane activa si citibila.
-    bool activate(Room& room, bool over_budget = false);
+    const char* activate(Room& room, bool recovery = false);
     bool hibernate(Room& room);
     // creeaza la nevoie si activeaza, luand singur lock-ul camerei;
     // nullptr = camera e activa, altfel raspunsul de eroare
@@ -116,7 +118,7 @@ private:
     // starea curenta ca inregistrari AOF; lock = false in copilul fork-ului
     bool dump_state(const std::function<bool(const AofRecord&)>& write, bool lock);
     void discard_active_snapshots();
-    pid_t rewrite_child_ = 0;   // copilul care scrie instantaneul, 0 = niciunul
+    std::atomic<pid_t> rewrite_child_{0}; // copilul care scrie instantaneul, 0 = niciunul
     uint64_t rewrite_from_ = 0; // offsetul AOF-ului curent la fork
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate

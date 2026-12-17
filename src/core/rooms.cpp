@@ -20,33 +20,43 @@ std::shared_ptr<Room> Database::find_room(const std::string& name, const bool cr
     return room;
 }
 
-bool Database::activate(Room& room, const bool over_budget) {
+const char* Database::activate(Room& room, const bool recovery) {
     room.last_access_time = get_current_time_ms();
-    if (room.state == RoomState::Active) return true;
+    if (room.state == RoomState::Active) return nullptr;
 
     // rezervam locul inainte de I/O: bugetul nu poate fi depasit nici de
     // activari concurente, fara sa parcurgem registrul sub lock
     size_t active = active_rooms.load();
     do {
-        if (active >= MAX_ACTIVE_ROOMS && !over_budget) return false;
+        if (active >= MAX_ACTIVE_ROOMS && !recovery) return ROOMS_FULL;
     } while (!active_rooms.compare_exchange_weak(active, active + 1));
 
     room.state = RoomState::Loading;
-    SnapshotManager::wakeup_room(room, record_pool);
+    // D4: un snapshot ilizibil refuza doar camera lui si ramane neatins. La recovery
+    // AOF-ul tine tot istoricul camerei, deci ea se reface din el.
+    if (SnapshotManager::wakeup_room(room, record_pool) == SnapshotManager::Wake::Unreadable) {
+        printf("Snapshot ilizibil pentru camera '%s'; %s\n", room.name.c_str(),
+               recovery ? "camera se reface din AOF" : "comenzile ei sunt refuzate");
+        if (!recovery) {
+            room.state = RoomState::Sleeping;
+            active_rooms.fetch_sub(1);
+            return SNAPSHOT_UNREADABLE;
+        }
+    }
     const size_t cost = room.keys_cost();
-    if (!over_budget && !eviction.fits(cost)) {
+    if (!recovery && !eviction.fits(cost)) {
         // camera nu incape in SOMNIUM_MAXMEMORY: renuntam la ce am incarcat;
         // snapshot-ul a ramas neatins, deci nu se schimba nimic
         for (const auto& [key, r] : room.keys) record_pool.destroy(r);
         room.keys.clear();
         room.state = RoomState::Sleeping;
         active_rooms.fetch_sub(1);
-        return false;
+        return ROOMS_FULL;
     }
     global_metrics.keys_in_ram.fetch_add(room.keys.size(), std::memory_order_relaxed);
     room.charge(static_cast<long long>(cost));
     room.state = RoomState::Active;
-    return true;
+    return nullptr;
 }
 
 bool Database::hibernate(Room& room) {
@@ -80,7 +90,7 @@ const char* Database::wake_room(const std::string& name) {
         room = find_room(name, true);
     }
     std::lock_guard lock(room->room_mutex);
-    return activate(*room) ? nullptr : ROOMS_FULL;
+    return activate(*room);
 }
 
 // ROOM name selecteaza (si trezeste) camera clientului; comenzile de administrare au
@@ -114,6 +124,7 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
     if (command == "ROOM.HIBERNATE") {
         if (name == "default") return "-ERR the default room is pinned\r\n";
         std::lock_guard lock(room->room_mutex);
+        if (rewrite_child_ > 0) return "-ERR AOF rewrite in progress, room stays active\r\n";
         return hibernate(*room) ? "+OK\r\n" : "-ERR snapshot failed, room stays active\r\n";
     }
 
@@ -157,8 +168,11 @@ void Database::hibernate_inactive_rooms() {
     for (const std::shared_ptr<Room>& room : candidates) {
         std::lock_guard room_lock(room->room_mutex);
 
-        // re-verificam sub lock: o comanda poate a ajuns la camera intre timp
-        if (room->state != RoomState::Active || get_current_time_ms() - room->last_access_time <= ROOM_IDLE_MS) {
+        // re-verificam sub lock: o comanda poate a ajuns la camera intre timp.
+        // In timpul rescrierii, copilul citeste snapshot-urile de acum, dar indexul
+        // cold de la fork: o hibernare ar pierde cheile evictate de atunci
+        if (room->state != RoomState::Active || get_current_time_ms() - room->last_access_time <= ROOM_IDLE_MS ||
+            rewrite_child_ > 0) {
             continue;
         }
         if (!hibernate(*room)) {

@@ -54,7 +54,7 @@ bool Database::dump_state(const std::function<bool(const AofRecord&)>& write, co
             if (lock) room_lock.lock();
             if (room->state == RoomState::Sleeping) {
                 Room snapshot(name);
-                if (SnapshotManager::has_snapshot(name) && !SnapshotManager::wakeup_room(snapshot, record_pool)) {
+                if (SnapshotManager::wakeup_room(snapshot, record_pool) == SnapshotManager::Wake::Unreadable) {
                     ok = false; // snapshot ilizibil: AOF-ul vechi ramane singura copie
                 }
                 for (const auto& [key, r] : snapshot.keys) {
@@ -107,12 +107,13 @@ std::string Database::start_background_rewrite() {
             ok = dump_state(write, false) && fsutil::write_all(fd, buf.data(), buf.size()) && fsutil::sync_fd(fd);
             _exit(ok ? 0 : 1);
         }
+        // inca sub lacatele camerelor: nicio hibernare nu incape intre fork si aici
+        if (pid > 0) rewrite_child_ = pid;
     }
     if (pid < 0) {
         aof.abort_rewrite();
         return "-ERR AOF rewrite failed (fork), previous AOF kept\r\n";
     }
-    rewrite_child_ = pid;
     printf("AOF: rescriere in fundal pornita (pid %d)\n", static_cast<int>(pid));
     return "+Background AOF rewrite started\r\n";
 }
