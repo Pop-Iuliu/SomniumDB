@@ -8,6 +8,10 @@ PER-2: o camera se trezeste complet sau deloc. Un snapshot ilizibil refuza
 camera lui (nu o trezeste goala si scriibila), ramane neatins, si rescrierile
 nu pierd camera. In timpul rescrierii nicio camera nu hiberneaza: copilul
 citeste snapshot-urile de acum, dar indexul cold de la fork.
+
+PER-3: o citire esuata din cold storage nu e o cheie absenta. GET, SET si DEL
+pe cheia ilizibila raspund cu eroare si n-o schimba, deci n-o suprascriu si nu
+raporteaza 0 sters.
 """
 
 import os
@@ -129,9 +133,29 @@ def sec_no_hibernate_during_rewrite(check):
         srv.cleanup()
 
 
+def sec_cold_read_error(check):
+    # 0 chei pe camera: dupa fiecare comanda toate cheile ajung in cold storage
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"})
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("MSET", "a", "1", "b", "2", "c", "3")
+        os.truncate(os.path.join(srv.workdir, "cold.bin"), 0)
+        err = ("err", "ERR cold storage read error")
+        replies = {"GET": c.cmd("GET", "a"), "SET": c.cmd("SET", "b", "x"), "DEL": c.cmd("DEL", "c")}
+        for name, r in replies.items():
+            check(f"PER-3: {name} pe o cheie ilizibila -> eroare", r == err, r)
+        again = [c.cmd("GET", k) for k in ("a", "b", "c")]
+        check("PER-3: cheile raman ilizibile, nu absente sau suprascrise", again == [err] * 3, again)
+        check("PER-3: celelalte chei merg", c.cmd("SET", "d", "4") == ("ok", "OK"))
+    finally:
+        srv.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
     run_with_retry(sec_unreadable_snapshot, fails)
     run_with_retry(sec_no_hibernate_during_rewrite, fails)
+    run_with_retry(sec_cold_read_error, fails)
     report(fails, "persist")
