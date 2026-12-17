@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <unistd.h>
 
 // SOMNIUM_CLOCK_OFFSET_MS muta ceasul: ceas controlabil pentru testele
 // de expirare peste restart (timp "trecut" cat serverul era oprit)
@@ -34,8 +36,11 @@ Database::Database(const Config& cfg)
     });
 
     // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte ajung in v3
-    if (aof.needs_rewrite()) {
-        rewrite_aof();
+    //    Esecul opreste pornirea: AOF-ul vechi nu poate primi inregistrari v3 in coada
+    if (aof.needs_rewrite() && !rewrite_aof()) {
+        fprintf(stderr, "AOF: rescrierea de la pornire a esuat; pornirea e refuzata, fisierul ramane neatins\n");
+        fflush(stdout);
+        _exit(1);
     }
 
     // 3) abia acum deschidem append-ul; fisier nou primeste header v3

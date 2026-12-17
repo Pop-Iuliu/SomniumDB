@@ -16,6 +16,8 @@ namespace resp {
 enum class Status { Complete, NeedMore, Malformed };
 
 constexpr uint64_t kMaxArgs = 1024 * 1024;
+// o inregistrare AOF: camera si 4 tokenuri de meta peste o comanda acceptata din retea
+constexpr uint64_t kMaxRecordArgs = kMaxArgs + 5;
 constexpr uint64_t kMaxBulk = 512ull * 1024 * 1024; // ca proto-max-bulk-len din Redis
 constexpr size_t kMaxHeader = 32;                   // prefix + 20 cifre + CRLF incap lejer
 
@@ -33,7 +35,7 @@ struct Partial {
 // Cu `partial`, un NeedMore tine minte unde a ramas, iar apelul urmator (acelasi pos,
 // acelasi args, buffer doar prelungit) continua de acolo.
 inline Status parse(const std::string& buf, const size_t pos, size_t* end, std::vector<std::string>* args,
-                    Partial* partial) {
+                    Partial* partial, const uint64_t max_args = kMaxArgs) {
     size_t p = pos;
 
     // "<prefix><numar zecimal fara semn>\r\n", cu cautarea CRLF marginita
@@ -57,7 +59,7 @@ inline Status parse(const std::string& buf, const size_t pos, size_t* end, std::
         p = pos + partial->next;
         count = partial->left;
     } else {
-        if (const Status st = header('*', kMaxArgs, &count); st != Status::Complete) return st;
+        if (const Status st = header('*', max_args, &count); st != Status::Complete) return st;
         args->clear();
     }
 
@@ -82,8 +84,9 @@ inline Status parse(const std::string& buf, const size_t pos, size_t* end, std::
     return Status::Complete;
 }
 
+// inregistrarile AOF (recovery si replicare)
 inline Status parse(const std::string& buf, const size_t pos, size_t* end, std::vector<std::string>* args) {
-    return parse(buf, pos, end, args, nullptr);
+    return parse(buf, pos, end, args, nullptr, kMaxRecordArgs);
 }
 
 constexpr size_t kMaxInline = 64 * 1024; // ca PROTO_INLINE_MAX_SIZE din Redis

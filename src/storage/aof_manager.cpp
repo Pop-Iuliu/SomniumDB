@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
-#include <fstream>
 #include <climits>
 #include <thread>
 #include <fcntl.h>
@@ -284,8 +283,21 @@ bool AOFManager::open_locked() {
     }
     bump_generation_locked();
 
+    // PER-4: dimensiunea reala, si la o redeschidere (pornire cu AOF-ul nescriibil, scriere
+    // esuata): o valoare veche muta coada copiata de rescriere in mijlocul istoricului.
+    // Ca Redis, dimensiunea de la deschidere e baza pentru rescrierea automata.
     struct stat sb{};
-    if (::fstat(fd_, &sb) != 0 || sb.st_size != 0) return true;
+    if (::fstat(fd_, &sb) != 0) {
+        healthy_ = false;
+        report_locked("fstat esuat pe appendonly.aof");
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+    size_ = static_cast<uint64_t>(sb.st_size);
+    base_size_ = size_.load();
+    publish_sizes();
+    if (sb.st_size != 0) return true;
     size_ = sizeof(kAofHeader) - 1;
     if (!fsutil::write_all(fd_, kAofHeader, sizeof(kAofHeader) - 1) || !sync_locked(fd_)) {
         healthy_ = false;
@@ -308,14 +320,8 @@ bool AOFManager::open_file() {
     if (!open_locked()) return false;
 
     // continutul deja pe disc e baza; coada pierduta la crash e contractul everysec
-    struct stat sb{};
-    size_ = ::fstat(fd_, &sb) == 0 ? static_cast<uint64_t>(sb.st_size) : 0;
     synced_ = size_.load(std::memory_order_relaxed);
     publish_sync_locked();
-
-    // ca Redis: dimensiunea de la pornire e baza pentru rescrierea automata
-    base_size_ = size_.load();
-    publish_sizes();
     if (sync_policy_ == SyncPolicy::Everysec) {
         printf("AOF: format v3, politica durabilitate: everysec (thread dedicat, interval %lld ms)\n",
                sync_interval_ms_);
@@ -406,27 +412,26 @@ bool AOFManager::flush() {
 }
 
 void AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
+    // PER-4: un AOF care exista dar nu poate fi citit opreste pornirea, neatins: altfel
+    // serverul ar porni gol, iar prima rescriere ar inlocui istoricul
+    const auto refuse = [](const char* what) {
+        fprintf(stderr, "AOF: %s: %s; pornirea e refuzata, fisierul ramane neatins\n", what, strerror(errno));
+        fflush(stdout);
+        _exit(1);
+    };
     struct stat sb{};
-    if (::stat(kAofPath, &sb) != 0 || sb.st_size == 0) {
+    if (::stat(kAofPath, &sb) != 0) {
+        if (errno != ENOENT) refuse("stat esuat");
         replaying_ = false;
         return;
     }
+    const int fd = ::open(kAofPath, O_RDONLY);
+    if (fd < 0) refuse("nu pot deschide appendonly.aof");
 
-    std::ifstream file(kAofPath, std::ios::binary);
-    if (!file.is_open()) {
-        replaying_ = false;
-        return;
-    }
-
+    // fisierul se pastreaza ca .corrupt abia cand rescrierea a reusit (commit_rewrite)
     auto preserve_as_corrupt = [&](const char* reason) {
-        const std::string dst = std::string(kAofPath) + ".corrupt." + std::to_string(now_ms());
-        if (::rename(kAofPath, dst.c_str()) != 0) {
-            fprintf(stderr, "AOF: corupt (%s) si redenumirea de diagnostic a esuat: %s\n", reason, strerror(errno));
-        } else {
-            printf("AOF: fisier corupt (%s); pastrat pentru diagnostic: %s\n", reason, dst.c_str());
-        }
-        // starea redata pana aici (posibil partiala) trebuie reserializata in
-        // v3, ca sa nu se piarda la urmatorul restart
+        printf("AOF: fisier corupt (%s); starea redata pana aici se rescrie in v3\n", reason);
+        corrupt_ = true;
         needs_rewrite_ = true;
     };
 
@@ -460,10 +465,11 @@ void AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
             pos = 0;
         }
         char chunk[1 << 16];
-        file.read(chunk, sizeof(chunk));
-        const size_t got = static_cast<size_t>(file.gcount());
+        ssize_t got;
+        while ((got = ::read(fd, chunk, sizeof(chunk))) < 0 && errno == EINTR) {}
+        if (got < 0) refuse("citire esuata"); // nu e sfarsitul fisierului: nimic nu se trunchiaza
         if (got == 0) return false;
-        buf.append(chunk, got);
+        buf.append(chunk, static_cast<size_t>(got));
         return true;
     };
 
@@ -518,7 +524,7 @@ void AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
         replayed++;
     }
 
-    file.close();
+    ::close(fd);
     printf("AOF Recovery: %zu inregistrari redate (format: %s)\n", replayed,
            fmt == Fmt::V3 ? "v3" : fmt == Fmt::V2 ? "v2" : fmt == Fmt::V1 ? "v1" : "necunoscut");
     replaying_ = false;
@@ -610,6 +616,19 @@ bool AOFManager::commit_rewrite() {
         return false;
     }
     rewrite_fd_ = -1;
+
+    // fisierul corupt ramane pentru diagnostic: un link, ca un crash inainte de rename
+    // sa lase AOF-ul in loc (pornirea urmatoare reface rescrierea)
+    if (corrupt_) {
+        const std::string dst = std::string(kAofPath) + ".corrupt." + std::to_string(now_ms());
+        if (::link(kAofPath, dst.c_str()) != 0) {
+            fprintf(stderr, "AOF: rescriere: nu pot pastra fisierul corupt: %s\n", strerror(errno));
+            ::unlink("appendonly.aof.tmp");
+            return false;
+        }
+        printf("AOF: fisierul corupt pastrat pentru diagnostic: %s\n", dst.c_str());
+        corrupt_ = false;
+    }
 
     // substitutie atomica: ori vechiul fisier, ori cel nou v3, niciodata unul partial
     if (::rename("appendonly.aof.tmp", kAofPath) != 0) {
