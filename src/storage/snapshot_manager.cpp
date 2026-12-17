@@ -37,22 +37,20 @@ void SnapshotManager::discard(const std::string& room_name) {
     if (has_snapshot(room_name)) ::unlink(filename.c_str());
 }
 
-bool SnapshotManager::wakeup_room(Room& room, PoolAllocator<Record, 1024>& pool) {
+SnapshotManager::Wake SnapshotManager::wakeup_room(Room& room, PoolAllocator<Record, 1024>& pool) {
     const std::string filename = "room_" + room.name + ".bin";
     struct stat sb{};
     // doar fisiere regulate conteaza; un director cu acelasi nume nu e un
     // snapshot (si poate servi drept injectie de esec la rename)
-    if (::stat(filename.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        return false;
-    }
+    if (::stat(filename.c_str(), &sb) != 0) return errno == ENOENT ? Wake::Missing : Wake::Unreadable;
+    if (!S_ISREG(sb.st_mode)) return Wake::Missing;
 
     std::string data(static_cast<size_t>(sb.st_size), '\0');
     {
         std::ifstream file(filename, std::ios::binary);
         if (!file.is_open() || sb.st_size > 0 &&
             !file.read(data.data(), static_cast<std::streamsize>(sb.st_size))) {
-            // fisierul exista dar nu poate fi citit: il pastram, nu il stergem
-            return false;
+            return Wake::Unreadable;
         }
     }
 
@@ -147,23 +145,13 @@ bool SnapshotManager::wakeup_room(Room& room, PoolAllocator<Record, 1024>& pool)
 
     if (corrupt) {
         for (const auto& [key, rec] : loaded) pool.destroy(rec);
-        const std::string dst = filename + ".corrupt." + std::to_string(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
-        if (::rename(filename.c_str(), dst.c_str()) != 0) {
-            fprintf(stderr, "Snapshot corupt pentru camera '%s' si nu poate fi pastrat deoparte: %s\n",
-                    room.name.c_str(), strerror(errno));
-        } else {
-            printf("Snapshot corupt pentru camera '%s'; pastrat pentru diagnostic: %s\n",
-                   room.name.c_str(), dst.c_str());
-        }
-        return false;
+        return Wake::Unreadable;
     }
 
     // abia acum, dupa incarcare valida, eliberam starea veche si o substituem
     destroy_all_records(room, pool);
     room.keys = std::move(loaded);
-    return true;
+    return Wake::Loaded;
 }
 
 bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, const int delay_ms) {

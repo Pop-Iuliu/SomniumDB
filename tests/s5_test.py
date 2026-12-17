@@ -301,18 +301,20 @@ def main():
                 else:
                     with open(snap, "wb") as f:
                         f.write(blob)
+                with open(snap, "rb") as f:
+                    before = f.read()
                 srv.start()
                 c = Client(srv)
-                c.cmd("ROOM", "cs")
-                check(f"snapshot {name}: camera folosibila (goala)", c.cmd("GET", "k1")[0] == "nil")
+                # PER-2: camera e refuzata, nu trezita goala si scriibila
+                check(f"snapshot {name}: camera refuzata",
+                      c.cmd("ROOM", "cs") == ("err", "ERR room snapshot unreadable"))
                 c.cmd("SET", "nk", "nv")
                 c.close()
-                check(f"snapshot {name}: pastrat pt diagnostic, nu sters",
-                      len(find_file(srv.workdir, "room_cs.bin.corrupt")) == 1,
-                      os.listdir(srv.workdir))
+                with open(snap, "rb") as f:
+                    check(f"snapshot {name}: fisierul ramane neatins", f.read() == before)
                 srv.restart()
                 c = Client(srv)
-                c.cmd("ROOM", "cs")
+                check(f"snapshot {name}: camera tot refuzata dupa restart", c.cmd("ROOM", "cs")[0] == "err")
                 check(f"snapshot {name}: serverul functioneaza normal dupa", c.cmd("GET", "nk") == ("bulk", b"nv"))
                 c.close()
             finally:

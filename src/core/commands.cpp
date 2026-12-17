@@ -15,7 +15,7 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
     const std::shared_ptr<Room> room = find_room(call.room_name, true);
     // camera adormita se trezeste sub lock-ul ei, nu sub lock-ul global
     std::lock_guard room_lock(room->room_mutex);
-    if (!activate(*room)) return ROOMS_FULL;
+    if (const char* err = activate(*room)) return err;
 
     const std::string reply = cmd.run(*this, {call.client_fd, call.command, call.args, call.room_name, room.get()});
 
