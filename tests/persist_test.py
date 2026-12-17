@@ -12,9 +12,17 @@ citeste snapshot-urile de acum, dar indexul cold de la fork.
 PER-3: o citire esuata din cold storage nu e o cheie absenta. GET, SET si DEL
 pe cheia ilizibila raspund cu eroare si n-o schimba, deci n-o suprascriu si nu
 raporteaza 0 sters.
+
+PER-4: recovery-ul nu strica si nu citeste gresit AOF-ul. Un AOF care exista dar
+nu poate fi deschis sau citit, si o rescriere de la pornire care esueaza, opresc
+pornirea si lasa fisierul neatins. Cel mai mare MSET acceptat supravietuieste
+restartului. Un AOF redeschis isi stie dimensiunea, deci coada copiata de
+rescriere e chiar coada.
 """
 
 import os
+import signal
+import subprocess
 import time
 
 from common import Client, Server, report, resp_cmd, run_with_retry
@@ -152,10 +160,124 @@ def sec_cold_read_error(check):
         srv.cleanup()
 
 
+AOF_HDR = b"*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n"
+ROOT = os.geteuid() == 0  # root ignora permisiunile: acele cazuri nu se pot provoca
+
+
+def refused(srv):
+    """Porneste binarul in directorul serverului; True daca iese singur cu eroare."""
+    env = dict(os.environ, REDIS_PORT=str(srv.port), SOMNIUM_NO_METRICS="1")
+    p = subprocess.Popen([srv.bin], cwd=srv.workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return p.wait(timeout=5) != 0
+    except subprocess.TimeoutExpired:
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        return False
+
+
+def sec_unreadable_aof(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"})
+    aof = os.path.join(srv.workdir, "appendonly.aof")
+    try:
+        os.mkdir(aof)  # open() reuseste, read() esueaza cu EISDIR: o eroare de citire, nu EOF
+        check("PER-4: eroare de citire -> pornire refuzata", refused(srv))
+        check("PER-4: eroare de citire -> AOF-ul ramane", os.path.isdir(aof))
+        os.rmdir(aof)
+        if not ROOT:
+            data = AOF_HDR + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1")
+            with open(aof, "wb") as f:
+                f.write(data)
+            os.chmod(aof, 0)
+            check("PER-4: AOF care nu se poate deschide -> pornire refuzata", refused(srv))
+            os.chmod(aof, 0o600)
+            with open(aof, "rb") as f:
+                check("PER-4: AOF-ul ramane neatins", f.read() == data)
+    finally:
+        srv.cleanup()
+
+
+def sec_startup_rewrite_fails(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    aof = os.path.join(srv.workdir, "appendonly.aof")
+    try:
+        data = AOF_HDR + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1") + b"XXXX\r\n"
+        with open(aof, "wb") as f:
+            f.write(data)
+        os.mkdir(aof + ".tmp")  # rescrierea nu isi poate crea fisierul temporar
+        check("PER-4: rescriere esuata la pornire -> pornire refuzata", refused(srv))
+        with open(aof, "rb") as f:
+            check("PER-4: AOF-ul corupt ramane neatins", f.read() == data)
+        check("PER-4: nicio copie .corrupt fara rescriere reusita",
+              not [f for f in os.listdir(srv.workdir) if ".corrupt" in f], os.listdir(srv.workdir))
+        os.rmdir(aof + ".tmp")
+        srv.start()
+        c = Client(srv)
+        check("PER-4: cu rescrierea posibila, starea redata ramane", c.cmd("GET", "k") == ("bulk", b"v"))
+        check("PER-4: fisierul corupt pastrat dupa rescriere",
+              len([f for f in os.listdir(srv.workdir) if ".corrupt" in f]) == 1, os.listdir(srv.workdir))
+    finally:
+        srv.cleanup()
+
+
+def sec_biggest_mset(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        pairs = (1024 * 1024 - 1) // 2  # cele mai multe argumente acceptate din retea
+        r = c.cmd("MSET", *[x for i in range(pairs) for x in (f"m{i}", "v")])
+        check("PER-4: MSET cu 524287 perechi", r == ("ok", "OK"), r)
+        kill_restart(srv)
+        c = Client(srv)
+        got = [c.cmd("GET", k) for k in ("m0", f"m{pairs - 1}")]
+        check("PER-4: MSET-ul maxim supravietuieste restartului", got == [("bulk", b"v")] * 2, got)
+    finally:
+        srv.cleanup()
+
+
+def sec_reopened_aof_size(check):
+    if ROOT:
+        print("SKIP PER-4: AOF read-only la pornire (root ignora permisiunile)")
+        return
+    # 2 chei pe camera: tot setul mare sta in cold storage, deci rescrierea dureaza
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
+    aof = os.path.join(srv.workdir, "appendonly.aof")
+    try:
+        srv.start()
+        c = Client(srv)
+        cmds = [resp_cmd("MSET", *[x for i in range(b, b + 1000) for x in (f"k{i}", "v" * 100)])
+                for b in range(0, 200000, 1000)]
+        c.s.sendall(b"".join(cmds))
+        check("PER-4: set mare incarcat", all(c.read_reply() == ("ok", "OK") for _ in cmds))
+        srv.stop()
+        os.chmod(aof, 0o400)
+        srv.start()
+        c = Client(srv)
+        check("PER-4: AOF read-only -> scrieri refuzate", c.cmd("SET", "k2", "v2")[0] == "err")
+        os.chmod(aof, 0o600)
+        check("PER-4: AOF redeschis", c.cmd("SET", "k2", "v2") == ("ok", "OK"))
+        c.cmd("REWRITEAOF")
+        c.cmd("SET", "k3", "v3")  # ajunge in coada copiata dupa instantaneu
+        check("PER-4: rescrierea era in curs", rewriting(c))
+        wait_rewrite(c)
+        kill_restart(srv)
+        c = Client(srv)
+        got = [c.cmd("GET", k) for k in ("k0", "k2", "k3")]
+        check("PER-4: dupa rescriere si restart, toate cheile",
+              got == [("bulk", b"v" * 100), ("bulk", b"v2"), ("bulk", b"v3")], got)
+    finally:
+        srv.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
     run_with_retry(sec_unreadable_snapshot, fails)
     run_with_retry(sec_no_hibernate_during_rewrite, fails)
     run_with_retry(sec_cold_read_error, fails)
+    run_with_retry(sec_unreadable_aof, fails)
+    run_with_retry(sec_startup_rewrite_fails, fails)
+    run_with_retry(sec_biggest_mset, fails)
+    run_with_retry(sec_reopened_aof_size, fails)
     report(fails, "persist")

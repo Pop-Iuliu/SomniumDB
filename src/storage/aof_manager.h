@@ -50,9 +50,10 @@ public:
     // Reda istoricul prin callback, inregistrare cu inregistrare.
     // Coada incompleta (crash in mijlocul unei comenzi) e trunchiata la
     // ultimul offset valid, pastrand exact istoricul complet. Coruperea din
-    // mijloc NU se trunchiaza: fisierul e redenumit .corrupt.<ts> pentru
-    // diagnostic si se porneste un AOF nou; starea redata se reserializeaza
-    // in v3 (needs_rewrite()).
+    // mijloc NU se trunchiaza: starea redata se reserializeaza in v3
+    // (needs_rewrite()), iar fisierul vechi ramane ca .corrupt.<ts> doar daca
+    // rescrierea reuseste. Un AOF care exista dar nu poate fi deschis sau
+    // citit opreste procesul, neatins.
     void recover(const std::function<void(const AofRecord&)>& replay);
 
     // Deschide fd-ul de append; scrie headerul v3 doar daca fisierul e nou.
@@ -144,6 +145,7 @@ private:
     bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
     std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
+    bool corrupt_ = false; // recovery-ul a gasit coruptie: commit_rewrite pastreaza fisierul vechi
     std::atomic<uint64_t> size_{0};      // octetii fisierului curent
     std::atomic<uint64_t> base_size_{0}; // dimensiunea dupa ultima rescriere (sau la pornire)
     uint64_t last_tail_ = 0;             // coada copiata peste instantaneu, la ultima rescriere
