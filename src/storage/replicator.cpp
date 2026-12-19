@@ -114,11 +114,14 @@ void Replicator::start() {
             long long delay = kTickMs;
             while (running_) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                const uint64_t before = peer.offset;
                 if (ship(peer)) {
-                    beat(peer);
-                    delay = kTickMs;
+                    // PER-5: un batch tine o singura camera, deci restul pleaca imediat
+                    // cat timp avanseaza; heartbeat-ul se numara doar la ritmul normal
+                    delay = peer.lag > 0 && peer.offset != before ? 0 : kTickMs;
+                    if (delay) beat(peer);
                 } else {
-                    delay = std::min(delay * 2, kMaxBackoffMs); // backoff exponential
+                    delay = std::min(std::max(delay, kTickMs) * 2, kMaxBackoffMs); // backoff exponential
                 }
                 publish(peer);
             }
@@ -189,34 +192,34 @@ bool Replicator::ship(Peer& peer) {
     std::string buf(std::min(size - peer.offset, kMaxBatchBytes), '\0');
     bool read_ok = fsutil::pread_all(aof, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
 
-    // comenzile de trimis si, dupa fiecare inregistrare, cate raspunsuri trebuie
-    // confirmate pana la ea si offsetul de dupa ea
+    // scrierile de trimis, toate dintr-o singura camera, si, dupa fiecare inregistrare,
+    // cate raspunsuri trebuie confirmate pana la ea si offsetul de dupa ea
     std::string out;
-    std::string room = peer.room;
+    std::string room; // camera batch-ului: a primei inregistrari proprii
     std::vector<std::pair<size_t, uint64_t>> marks;
     bool misaligned = false; // prima inregistrare de la offset nu e RESP valid
     const auto build = [&] {
         size_t expected = 0, pos = 0, end = 0;
         std::vector<std::string> t;
         out.clear();
-        room = peer.room;
+        room.clear();
         marks.clear();
         resp::Status st;
         while ((st = resp::parse(buf, pos, &end, &t)) == resp::Status::Complete) {
-            pos = end;
             // v3: [room, CMD, args..., META, expire, ts, node]; headerul si
             // inregistrarile venite de la alti noduri doar avanseaza offsetul
             const size_t n = t.size();
             uint64_t node = 0;
-            if (n >= 7 && t[n - 4] == "SOMNIUM-META" && fsutil::parse_u64(t[n - 1], &node) && node == node_id_) {
+            const bool own = n >= 7 && t[n - 4] == "SOMNIUM-META" && fsutil::parse_u64(t[n - 1], &node) &&
+                             node == node_id_;
+            // PER-5: alta camera incepe batch-ul urmator, ca ROOM-ul ei sa fie confirmat inaintea scrierilor
+            if (own && !room.empty() && t[0] != room) break;
+            pos = end;
+            if (own) {
+                room = t[0];
                 std::string cmd = t[1];
                 std::ranges::transform(cmd, cmd.begin(), ::toupper);
                 const auto send = [&](const std::vector<std::string>& command) {
-                    if (t[0] != room) {
-                        out += encode({"ROOM", t[0]});
-                        ++expected;
-                        room = t[0];
-                    }
                     out += encode(command);
                     ++expected;
                 };
@@ -254,26 +257,30 @@ bool Replicator::ship(Peer& peer) {
         save(peer);
     }
 
-    // un batch care a ajuns la capatul AOF-ului se incheie cu frontiera (si tine loc
-    // de heartbeat); altfel, fara nimic de trimis, un PING. Marcajele nu le numara.
-    const bool reached_end = read_ok && (marks.empty() ? peer.offset : marks.back().second) == size;
-    size_t total = expected;
-    if (reached_end) {
-        out += encode({"REPLFRONTIER", std::to_string(node_id_), std::to_string(frontier)});
-        ++total;
-    } else if (expected == 0) {
-        out = encode({"PING"});
-        total = 1;
-    }
-
+    // PER-5: scrierile pleaca abia dupa +OK la ROOM. Intr-un singur pipeline, un ROOM
+    // refuzat (ex. ROOMS FULL la peer) le lasa sa cada in camera selectata inainte
     size_t acked = 0;
-    const bool alive = deliver(peer, out, total, &acked);
+    bool alive = true;
+    if (expected > 0 && room != peer.room) {
+        size_t ok = 0;
+        alive = deliver(peer, encode({"ROOM", room}), 1, &ok);
+        peer.room = alive && ok == 1 ? room : "";
+    }
+    if (alive && expected > 0 && peer.room == room) alive = deliver(peer, out, expected, &acked);
+
+    // la capatul AOF-ului, frontiera (tine loc si de heartbeat), dar doar cu tot batch-ul
+    // confirmat: ea promite ca scrierile de sub ea au ajuns, iar peer-ul ar respinge
+    // reincercarea lor ca prea veche. Altfel, fara nimic de trimis, un PING.
+    const bool reached_end = read_ok && (marks.empty() ? peer.offset : marks.back().second) == size;
+    if (alive && acked == expected && (reached_end || expected == 0)) {
+        size_t ok = 0;
+        alive = deliver(peer, reached_end ? encode({"REPLFRONTIER", std::to_string(node_id_), std::to_string(frontier)})
+                                          : encode({"PING"}), 1, &ok);
+    }
     if (!alive) {
         disconnect(peer);
         acked = 0;
     }
-    // un raspuns de eroare (ex. ROOMS FULL la peer) lasa camera incerta
-    if (expected > 0) peer.room = acked == expected ? room : "";
 
     const uint64_t before = peer.offset;
     for (const auto& [replies, offset] : marks) {

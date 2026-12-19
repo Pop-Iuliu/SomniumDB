@@ -18,6 +18,11 @@ nu poate fi deschis sau citit, si o rescriere de la pornire care esueaza, opresc
 pornirea si lasa fisierul neatins. Cel mai mare MSET acceptat supravietuieste
 restartului. Un AOF redeschis isi stie dimensiunea, deci coada copiata de
 rescriere e chiar coada.
+
+PER-5: un ROOM refuzat de peer opreste batch-ul de replicare. Scrierile unei
+camere pleaca doar dupa +OK la ROOM-ul ei, deci nu cad in camera selectata
+inainte, iar frontiera pleaca doar cu tot batch-ul confirmat, deci reincercarea
+nu e respinsa ca prea veche.
 """
 
 import os
@@ -25,7 +30,7 @@ import signal
 import subprocess
 import time
 
-from common import Client, Server, report, resp_cmd, run_with_retry
+from common import Client, Server, report, resp_cmd, run_with_retry, wait_until
 
 # peer-ul nu raspunde niciodata: watermark-ul ramane 0, tombstone-urile raman
 ENV = {"SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": "1", "SOMNIUM_PEERS": "127.0.0.1:1"}
@@ -272,6 +277,33 @@ def sec_reopened_aof_size(check):
         srv.cleanup()
 
 
+def sec_room_refused(check):
+    def node(node_id, port, peer_port):
+        return Server(port=port, keep_dir_on_retry=True, env_extra={
+            "SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": str(node_id), "SOMNIUM_PEERS": f"127.0.0.1:{peer_port}"})
+
+    a, b = node(1, 6391, 6392), node(2, 6392, 6391)
+    try:
+        a.start()
+        b.start()
+        ca, cb, cb_default = Client(a), Client(b), Client(b)
+        cb_default.cmd("GET", "x")  # default se trezeste la prima comanda
+        cb.cmd("ROOM", "r1")
+        cb.cmd("ROOM", "r2")  # default, r1, r2: toate cele 3 locuri ale lui B
+        ca.cmd("ROOM", "r4")
+        ca.cmd("SET", "k", "v")
+        time.sleep(1.5)  # cateva incercari de replicare, toate refuzate
+        r = cb_default.cmd("GET", "k")
+        check("PER-5: scrierea nu cade in camera selectata inainte", r[0] == "nil", r)
+        check("PER-5: B elibereaza un loc", cb.cmd("ROOM.HIBERNATE", "r1") == ("ok", "OK"))
+        cb.cmd("ROOM", "r4")
+        check("PER-5: scrierea ajunge in camera ei dupa ce se elibereaza un loc",
+              wait_until(lambda: cb.cmd("GET", "k") == ("bulk", b"v"), timeout=5), cb.cmd("GET", "k"))
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -282,4 +314,5 @@ if __name__ == "__main__":
     run_with_retry(sec_startup_rewrite_fails, fails)
     run_with_retry(sec_biggest_mset, fails)
     run_with_retry(sec_reopened_aof_size, fails)
+    run_with_retry(sec_room_refused, fails)
     report(fails, "persist")
