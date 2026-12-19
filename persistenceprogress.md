@@ -2,7 +2,7 @@
 
 A step-by-step plan to stop the restart from costing O(dataset). Today the AOF is the only complete copy of the data, so every start replays all of it. After this plan, each room's snapshot is a real checkpoint, the AOF is a write-ahead log (WAL) that covers only what the checkpoints do not, and a start reads the log tail and loads only the rooms that have records in it.
 
-No step is implemented yet. Each one starts only when it is asked for.
+Phase 1 is done (PER-1 to PER-4). Each remaining step starts only when it is asked for.
 
 ## Objectives
 
@@ -25,10 +25,10 @@ No step is implemented yet. Each one starts only when it is asked for.
 
 | Step | Title | Phase | Status |
 | --- | --- | --- | --- |
-| PER-1 | Replay clears the tombstone of a key written again | 1. Prerequisites | TODO |
-| PER-2 | A room wakes completely or not at all | 1. Prerequisites | TODO |
-| PER-3 | A cold read error is not a missing key | 1. Prerequisites | TODO |
-| PER-4 | Recovery never damages or misreads the AOF | 1. Prerequisites | TODO |
+| PER-1 | Replay clears the tombstone of a key written again | 1. Prerequisites | DONE (#55) |
+| PER-2 | A room wakes completely or not at all | 1. Prerequisites | DONE (#56) |
+| PER-3 | A cold read error is not a missing key | 1. Prerequisites | DONE (#57) |
+| PER-4 | Recovery never damages or misreads the AOF | 1. Prerequisites | DONE (#58) |
 | PER-5 | A refused `ROOM` stops the replication batch | 1. Prerequisites | TODO |
 | PER-6 | Split the AOF into segments | 2. Format | TODO |
 | PER-7 | Cold files, cold index and tombstones belong to the room | 2. Format | TODO |
@@ -99,6 +99,8 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 
 **Files:** `src/core/persistence.cpp`, `tests/persist_test.py`, `tests/run_all.sh`.
 
+**Done (#55):** as planned. The test also covers `MSET` after a `DEL`.
+
 ### PER-2: A room wakes completely or not at all
 
 **Why:** findings 3, 4 and 5. Decision D4.
@@ -115,6 +117,8 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 
 **Files:** `src/storage/snapshot_manager.*`, `src/core/rooms.cpp`, `src/core/persistence.cpp`, tests that expect `.corrupt` snapshots.
 
+**Done (#56).** Changed from the plan: the rewrite check sits in the two callers of `hibernate`, not in `hibernate` itself. `ROOM.HIBERNATE` answers `-ERR AOF rewrite in progress, room stays active`, and the watchdog skips the room without logging a failure. `activate` returns the RESP error instead of a bool. `rewrite_child_` became atomic, since the watchdog reads it, and is set while the room locks taken for the fork are still held, so no hibernation fits between the fork and the store.
+
 ### PER-3: A cold read error is not a missing key
 
 **Why:** finding 6. After PER-10, the cold file is the only copy of those values.
@@ -128,6 +132,8 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 **Not in this step:** undoing the first keys of a multi-key command that fails on a later one.
 
 **Files:** `src/storage/eviction_manager.*`, `src/core/commands.cpp`.
+
+**Done (#57):** as planned, with a dedicated `EvictionManager::ReadError`. During replay it is not caught, so a cold read error stops the start.
 
 ### PER-4: Recovery never damages or misreads the AOF
 
@@ -144,6 +150,8 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 **Done when:** an `MSET` of 524,287 pairs survives a restart; `REWRITEAOF` after a startup with a read-only AOF keeps every key; a corrupt AOF with `appendonly.aof.tmp` as a directory stops the start and leaves the AOF as it was.
 
 **Files:** `src/storage/aof_manager.*`, `src/core/resp.h`, `src/core/database.cpp`, `src/storage/replicator.cpp`.
+
+**Done (#58).** Changed from the plan: `replicator.cpp` is untouched, because both AOF readers go through the 4-argument `resp::parse`, which now allows `kMaxRecordArgs`; the network keeps `kMaxArgs`. The sizes are set in `open_locked`, the one place every reopen goes through. The corrupt file is kept as `.corrupt.<ts>` through a hard link made just before the rename of the rewrite, so a crash in between still leaves the AOF in place. A refused start exits with code 1. The read error is triggered without root by an `appendonly.aof` directory (`read` fails with `EISDIR`); the read-only and mode 000 cases are skipped as root. A follow-up commit in the same PR made the test check the refusal message, since a port still in use also made the server exit.
 
 ### PER-5: A refused `ROOM` stops the replication batch
 
