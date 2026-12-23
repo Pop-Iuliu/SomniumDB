@@ -22,6 +22,8 @@
 //     hibernare indica mereu camera inregistrata
 enum class RoomState { Sleeping, Loading, Active, Hibernating };
 
+class SnapshotImage; // snapshot_manager.h
+
 // costul estimat al unei inregistrari in RAM: cheie, valoare si o regie fixa
 // (Record, nodul din hashmap, headerul cheii). O estimare, nu contabilitate de alocator.
 constexpr size_t kRecordOverhead = sizeof(Record) + sizeof(std::string) + 2 * sizeof(void*);
@@ -71,9 +73,12 @@ public:
     // acopera (UINT64_MAX = niciuna). Segmentele de la el incolo raman pe disc. 0 cat timp
     // snapshot-ul e ilizibil: jurnalul poate fi singura copie
     std::atomic<uint64_t> first_uncovered{UINT64_MAX};
-    // un checkpoint al camerei se scrie acum: nu hiberneaza si nu se compacteaza, altfel
+    // un checkpoint al camerei se face acum: nu hiberneaza si nu se compacteaza, altfel
     // imaginea mai veche ar inlocui un snapshot mai nou
     std::atomic<bool> imaging{false};
+    // PER-11: imaginea in care se copiaza camera acum, in felii; nullptr = niciuna. O cheie care
+    // trece intre RAM si cold storage nu lasa urma in jurnal, deci se adauga si aici
+    SnapshotImage* image = nullptr;
     // snapshot ilizibil la pornire: camera ramane refuzata, fiindca inregistrarile ei din
     // jurnal au fost sarite
     bool unreadable = false;

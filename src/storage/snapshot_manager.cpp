@@ -161,12 +161,19 @@ bool SnapshotManager::parse(const std::string_view data, Room& room, PoolAllocat
         std::string key = in.text();
         const auto off = in.number<uint64_t>();
         const auto len = in.number<uint64_t>();
-        // o cheie e fie in RAM, fie in index; o inregistrare are cel putin headerul ei
-        if (!in.ok || len < ColdFile::kHeader || off > INT64_MAX || len > INT64_MAX - off || loaded.contains(key) ||
-            !cold.index.try_emplace(std::move(key), ColdFile::Ref{off, len}).second) {
+        // o inregistrare are cel putin headerul ei
+        if (!in.ok || len < ColdFile::kHeader || off > INT64_MAX || len > INT64_MAX - off) {
             in.ok = false;
             break;
         }
+        // o cheie e fie in RAM, fie in index
+        if (const auto it = loaded.find(key); it != loaded.end()) {
+            pool.destroy(it->second);
+            loaded.erase(it);
+        }
+        const auto [it, inserted] = cold.index.try_emplace(std::move(key));
+        if (!inserted) live -= it->second.len;
+        it->second = {off, len};
         live += len;
         // capatul fisierului logic: ce a fost scris dupa snapshot se suprascrie
         cold.file_bytes = std::max(cold.file_bytes, off + len);
@@ -238,56 +245,90 @@ namespace {
         }
     };
 
-    // tot formatul v3, in afara de suma finala; feed(date, lungime)
-    template <typename Feed>
-    void encode(const Room& room, const uint64_t watermark, const Feed& feed) {
-        const auto number = [&](const auto v) { feed(reinterpret_cast<const char*>(&v), sizeof(v)); };
-        const auto text = [&](const std::string& v) {
-            number(static_cast<uint64_t>(v.size()));
-            feed(v.data(), v.size());
-        };
+    void number(std::string& out, const auto v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); }
+    void text(std::string& out, const std::string& v) {
+        number(out, static_cast<uint64_t>(v.size()));
+        out += v;
+    }
 
-        std::string header(SNAPSHOT_MAGIC);
-        header.append(reinterpret_cast<const char*>(&SNAPSHOT_VERSION), sizeof(SNAPSHOT_VERSION));
-        for (const uint64_t v : {room.logged.segment, room.logged.offset, watermark, room.cold.generation,
-                                 uint64_t{room.keys.size()}, uint64_t{room.cold.index.size()},
-                                 uint64_t{room.tombstones.size()}}) {
-            header.append(reinterpret_cast<const char*>(&v), sizeof(v));
-        }
-        feed(header.data(), header.size());
-        number(SnapshotManager::checksum(header));
-        for (const auto& [key, rec] : room.keys) {
-            text(key);
-            text(rec->value);
-            number(rec->expire_at);
-            number(rec->timestamp_ms);
-            number(rec->node_id);
-        }
-        for (const auto& [key, ref] : room.cold.index) {
-            text(key);
-            number(ref.off);
-            number(ref.len);
-        }
-        for (const auto& [key, v] : room.tombstones) {
-            text(key);
-            number(v.ts);
-            number(v.node);
-        }
+    std::string header(const LogPosition at, const uint64_t watermark, const uint64_t generation, const uint64_t keys,
+                       const uint64_t cold, const uint64_t tombstones) {
+        std::string out(SNAPSHOT_MAGIC);
+        number(out, SNAPSHOT_VERSION);
+        for (const uint64_t v : {at.segment, at.offset, watermark, generation, keys, cold, tombstones}) number(out, v);
+        number(out, SnapshotManager::checksum(out));
+        return out;
+    }
+
+    // cate o inregistrare din fiecare lista a formatului v3
+    void entry(std::string& out, const std::string& key, const Record& r) {
+        text(out, key);
+        text(out, r.value);
+        number(out, r.expire_at);
+        number(out, r.timestamp_ms);
+        number(out, r.node_id);
+    }
+    void entry(std::string& out, const std::string& key, const Record* r) { entry(out, key, *r); }
+    void entry(std::string& out, const std::string& key, const ColdFile::Ref& ref) {
+        text(out, key);
+        number(out, ref.off);
+        number(out, ref.len);
+    }
+    void entry(std::string& out, const std::string& key, const Version& v) {
+        text(out, key);
+        number(out, v.ts);
+        number(out, v.node);
     }
 } // namespace
 
-std::string SnapshotManager::image(const Room& room, const uint64_t watermark) {
-    std::string out;
-    out.reserve(room.bytes); // costul estimat e peste ce ocupa inregistrarile in fisier
-    encode(room, watermark, [&](const char* data, const size_t n) { out.append(data, n); });
-    return out;
+void SnapshotImage::Section::add(const std::string& key, const auto& value) {
+    constexpr size_t kChunk = 1 << 20;
+    if (chunks.empty() || chunks.back().size() >= kChunk) chunks.emplace_back().reserve(kChunk + (1 << 16));
+    const size_t before = chunks.back().size();
+    entry(chunks.back(), key, value);
+    bytes += chunks.back().size() - before;
+    ++count;
 }
 
-bool SnapshotManager::write_image(const std::string& room_name, const std::string& image, const int cold_fd,
+void SnapshotImage::add(const std::string& key, const Record& r) { keys_.add(key, r); }
+void SnapshotImage::add(const std::string& key, const ColdFile::Ref& ref) { cold_.add(key, ref); }
+
+// Un rehash muta cheile intre bucket-uri, deci lista se reia de la zero; tabela cel putin se
+// dubleaza de fiecare data, deci se intampla rar. Ce s-a adaugat cu add() se poate uita atunci:
+// cheia e in RAM sau in index, iar ce se parcurge de aici incolo o gaseste.
+bool SnapshotImage::walk(const auto& map, Section& out) {
+    if (bucket_ == 0 || buckets_ != map.bucket_count()) {
+        out = {};
+        bucket_ = 0;
+        buckets_ = map.bucket_count();
+    }
+    const size_t end = std::min(bucket_ + 1024, buckets_), full = out.bytes + (1 << 20);
+    for (; bucket_ < end && out.bytes < full; ++bucket_) {
+        for (auto it = map.begin(bucket_); it != map.end(bucket_); ++it) out.add(it->first, it->second);
+    }
+    if (bucket_ < buckets_) return false;
+    bucket_ = 0;
+    return true;
+}
+
+bool SnapshotImage::step(const Room& room, const uint64_t watermark) {
+    // cold storage dupa RAM: o cheie evictata inainte sa-i vina randul e gasita in index
+    const bool done = phase_ == 0 ? walk(room.keys, keys_)
+                    : phase_ == 1 ? walk(room.cold.index, cold_)
+                                  : walk(room.tombstones, tombs_);
+    if (!done || ++phase_ < 3) return false;
+    header_ = header(at_, watermark, room.cold.generation, keys_.count, cold_.count, tombs_.count);
+    return true;
+}
+
+bool SnapshotManager::write_image(const std::string& room_name, const SnapshotImage image, const int cold_fd,
                                   const int delay_ms) {
     if (cold_fd >= 0 && !fsutil::sync_fd(cold_fd)) return false;
     SnapshotFile file(room_name, delay_ms);
-    file.write(image);
+    file.write(image.header_);
+    for (const auto* section : {&image.keys_, &image.cold_, &image.tombs_}) {
+        for (const std::string& chunk : section->chunks) file.write(chunk);
+    }
     return file.commit();
 }
 
@@ -295,13 +336,19 @@ bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& po
                                      const int delay_ms) {
     SnapshotFile file(room.name, delay_ms);
     // in bucati: putine syscall-uri, fara tampon de marimea intregii camere in memorie
-    std::string buf;
-    encode(room, watermark, [&](const char* data, const size_t n) {
-        buf.append(data, n);
-        if (buf.size() < (1 << 16)) return;
-        file.write(buf);
-        buf.clear();
-    });
+    std::string buf = header(room.logged, watermark, room.cold.generation, room.keys.size(), room.cold.index.size(),
+                             room.tombstones.size());
+    const auto put = [&](const auto& map) {
+        for (const auto& [key, value] : map) {
+            entry(buf, key, value);
+            if (buf.size() < (1 << 16)) continue;
+            file.write(buf);
+            buf.clear();
+        }
+    };
+    put(room.keys);
+    put(room.cold.index);
+    put(room.tombstones);
     file.write(buf);
     if (!file.commit()) return false;
 

@@ -1,7 +1,7 @@
 """S14 "padnags": checkpoint-ul in fundal, fara pauza lunga pentru clienti.
 
 Verifica: in timpul checkpoint-ului unui set mare de date, latenta clientilor ramane
-mica (camera se copiaza in memorie intre doua comenzi, iar alt thread o scrie); scrierile
+mica (camera se copiaza in felii, intre comenzi, iar alt thread o scrie); scrierile
 si stergerile facute cat timp se scrie raman in segmentul nou si supravietuiesc
 restartului; o a doua cerere in acest timp e refuzata clar.
 """
@@ -33,10 +33,11 @@ def sec_background(check):
 
         t0 = time.time()
         check("REWRITEAOF porneste in fundal", c.cmd("REWRITEAOF")[0] == "ok")
+        t = time.time()
         r = c.cmd("REWRITEAOF")
+        worst, i = time.time() - t, 0  # camera se copiaza imediat dupa primul raspuns
         check("a doua cerere in timpul rescrierii e refuzata", r[0] == "err" or not rewriting(c), r)
 
-        worst, i = 0.0, 0
         while True:
             t = time.time()
             c.cmd("SET", f"during{i}", str(i))  # dupa imagine: doar in segmentul nou

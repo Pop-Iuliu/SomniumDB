@@ -101,19 +101,21 @@ private:
     void apply_record(const AofRecord& rec, const std::string& command, Room& room); // room_mutex prins
 
     // PER-10: un checkpoint trece pe un segment nou, apoi salveaza pe rand camerele active cu
-    // scrieri neacoperite: imaginea in memorie aici, pe thread-ul de comenzi, iar scrierea pe
-    // alt thread. La sfarsit se sterg segmentele de care nu mai are nevoie nimeni. O camera
+    // scrieri neacoperite: imaginea in memorie aici, pe thread-ul de comenzi, in felii
+    // (PER-11), iar scrierea pe alt thread. La sfarsit se sterg segmentele de care nu mai are nevoie nimeni. O camera
     // care nu s-a putut salva nu sterge nimic, iar jurnalul ei ramane.
     bool start_checkpoint();
     void queue_uncovered();             // camerele active cu scrieri neacoperite
-    void image_room(const std::shared_ptr<Room>& room); // room_mutex prins
+    void write_image();                 // imaginea completa pleaca spre disc; room_mutex prins
     void finish_image();
     uint64_t uncovered_segment();       // cel mai vechi segment cu scrieri neacoperite
     bool checkpoint_ = false;           // in curs; toate, doar thread-ul de comenzi
     bool checkpoint_failed_ = false;
     uint64_t checkpoint_bytes_ = 0;
     std::vector<std::shared_ptr<Room>> to_image_;
-    std::shared_ptr<Room> imaged_;      // camera a carei imagine se scrie acum
+    std::shared_ptr<Room> imaged_;      // camera a carei imagine se copiaza sau se scrie acum
+    std::optional<SnapshotImage> image_; // cat se copiaza
+    std::chrono::steady_clock::time_point slice_end_; // cand s-a oprit ultima felie
     LogPosition image_position_;
     std::future<bool> image_written_;
 
@@ -196,8 +198,9 @@ public:
     std::atomic<uint64_t>& replication_needed() { return aof.peers_need; }
 
     // avanseaza checkpoint-ul in curs, sau porneste unul cand jurnalul a crescut destul; bucla de
-    // evenimente il cheama intre comenzi, dupa flush_aof(). wait: asteapta scrierea (pornirea)
-    void checkpoint_step(bool wait = false);
+    // evenimente il cheama intre comenzi, dupa flush_aof(). wait: asteapta scrierea (pornirea).
+    // true = mai are de copiat, deci bucla nu asteapta alt eveniment
+    bool checkpoint_step(bool wait = false);
 
     void hibernate_inactive_rooms();
     void clean_expired_keys();

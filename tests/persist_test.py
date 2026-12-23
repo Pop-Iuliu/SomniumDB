@@ -43,6 +43,9 @@ stergeri; unul gol sau ramas in urma primeste tot, din snapshot-uri si din jurna
 PER-10: checkpoint-urile inlocuiesc rescrierea AOF. Jurnalul si redarea lui raman marginite
 oricat cresc datele; un crash in orice punct al unui checkpoint nu pierde si nu invie nimic;
 bazele scrise de PER-6..9 se citesc in continuare.
+
+PER-11: o camera se copiaza in felii, intre comenzi. Ce se schimba pe parcurs nu se pierde si nu
+revine, iar snapshot-ul nu tine in RAM mai mult decat bugetul.
 """
 
 import os
@@ -488,6 +491,116 @@ def sec_kill_while_imaging(check):
         kill_restart(srv)
         got = Client(srv).cmd("MGET", "a", "b")
         check("PER-10: SIGKILL inainte de scriere", got == ("array", [("bulk", b"2"), ("nil", None)]), got)
+    finally:
+        srv.cleanup()
+
+
+def pipeline(c, cmds):
+    c.s.sendall(b"".join(resp_cmd(*cmd) for cmd in cmds))
+    return [c.read_reply() for _ in cmds]
+
+
+def sec_sliced_checkpoint(check):
+    # camera se copiaza in felii: intre ele cheile se scriu, se sterg, expira si se muta intre RAM
+    # si cold storage, iar tabelele cresc (rehash). Dupa SIGKILL starea e exact cea confirmata
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "10000"}, keep_dir_on_retry=True)
+    rnd = random.Random(11)
+    try:
+        srv.start()
+        c = Client(srv)
+        want = {f"k{i}": f"v{i}" for i in range(30000)}
+        pipeline(c, [("SET", k, v) for k, v in want.items()])
+        for turn in range(4):
+            cmds = [("REWRITEAOF",)]
+            for i in range(12000):
+                key = f"k{rnd.randrange(len(want))}"
+                op = rnd.random()
+                if op < 0.6:
+                    cmds.append(("GET", key))  # din cold storage in RAM; alta cheie iese
+                elif op < 0.7:
+                    key = f"k{len(want)}"
+                    want[key] = f"nou{i}"
+                    cmds.append(("SET", key, want[key]))
+                elif op < 0.8:
+                    want[key] = f"{turn}-{i}"
+                    cmds.append(("SET", key, want[key]))
+                elif op < 0.9:
+                    want[key] = None
+                    cmds.append(("DEL", key))
+                elif op < 0.95:
+                    want[key] = None
+                    cmds.append(("SET", key, "expira", "PX", "1"))
+                elif want[key]:  # una cu PX 1 poate fi inca vie
+                    cmds.append(("PEXPIRE", key, "600000"))
+            started = pipeline(c, cmds)[0]
+            check(f"PER-11: runda {turn}: checkpoint pornit", started[0] == "ok", started)
+            wait_rewrite(c)
+            check(f"PER-11: runda {turn}: segmentele vechi sterse", len(names(srv)) == 1, names(srv))
+            kill_restart(srv)
+            c = Client(srv)
+            wrong = []
+            keys = list(want)
+            for at in range(0, len(keys), 1000):
+                part = keys[at:at + 1000]
+                for key, got in zip(part, c.cmd("MGET", *part)[1]):
+                    if got != (("bulk", want[key].encode()) if want[key] else ("nil", None)):
+                        wrong.append((key, want[key], got))
+            check(f"PER-11: runda {turn}: starea confirmata, dupa SIGKILL", not wrong, (len(wrong), wrong[:5]))
+    finally:
+        srv.cleanup()
+
+
+def sec_rehash_while_copying(check):
+    # 85200 de chei stau in 85229 de bucket-uri (libstdc++), deci primele scrieri de dupa
+    # REWRITEAOF cresc tabela in timpul copierii: cheile vechi trec in bucket-uri deja parcurse
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        pipeline(c, [("SET", f"k{i}", "v") for i in range(85200)])
+        c.cmd("REWRITEAOF")
+        pipeline(c, [("SET", f"k{i}", "v") for i in range(85200, 85300)])
+        wait_rewrite(c)
+        kill_restart(srv)
+        got = Client(srv).cmd("MGET", *[f"k{i}" for i in range(85300)])[1]
+        lost = [i for i, v in enumerate(got) if v != ("bulk", b"v")]
+        check("PER-11: tabela creste in timpul copierii: nimic pierdut", not lost, (len(lost), lost[:5]))
+    finally:
+        srv.cleanup()
+
+
+def sec_copy_keeps_up(check):
+    # un pipeline adanc ruleaza 8192 de comenzi pe iteratie: cu o singura felie de fiecare data,
+    # copierea a 100000 de chei ar dura 800000 de comenzi, iar jurnalul ar creste odata cu ele
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        pipeline(c, [("SET", f"k{i}", "v") for i in range(100000)])
+        got = pipeline(c, [("REWRITEAOF",)] + [("SET", f"k{i % 100000}", "w") for i in range(300000)] + [("INFO",)])
+        check("PER-11: checkpoint-ul se termina sub scrieri continue", b"Rescriere AOF: inactiva" in got[-1][1], got[-1])
+    finally:
+        srv.cleanup()
+
+
+def sec_image_within_budget(check):
+    # citirile muta chei prin RAM in timpul copierii, fara nicio urma in jurnal: snapshot-ul nu are
+    # voie sa le puna pe toate in RAM, altfel camera n-ar mai incapea in buget la trezire
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAXMEMORY": "3000000"}, keep_dir_on_retry=True)
+    rnd = random.Random(12)
+    try:
+        srv.start()
+        c = Client(srv)
+        pipeline(c, [("SET", f"k{i}", "v" * 100) for i in range(100000)])
+        for turn in range(5):
+            pipeline(c, [("SET", "k0", "v" * 100), ("REWRITEAOF",)])
+            # loturi mici: un pipeline adanc s-ar termina inainte sa inceapa parcurgerea indexului cold
+            while rewriting(c):
+                pipeline(c, [("GET", f"k{rnd.randrange(100000)}") for _ in range(100)])
+            kill_restart(srv)
+            c = Client(srv)
+            got = c.cmd("GET", "k7")
+            check(f"PER-11: runda {turn}: camera incape in buget dupa SIGKILL", got == ("bulk", b"v" * 100), got)
     finally:
         srv.cleanup()
 
@@ -1181,6 +1294,10 @@ if __name__ == "__main__":
     run_with_retry(sec_old_base, fails)
     run_with_retry(sec_kill_while_imaging, fails)
     run_with_retry(sec_bounded_log, fails)
+    run_with_retry(sec_sliced_checkpoint, fails)
+    run_with_retry(sec_rehash_while_copying, fails)
+    run_with_retry(sec_copy_keeps_up, fails)
+    run_with_retry(sec_image_within_budget, fails)
     run_with_retry(sec_segment_rules, fails)
     run_with_retry(sec_header_clock, fails)
     run_with_retry(sec_peer_after_rewrite, fails)
