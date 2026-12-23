@@ -2,7 +2,7 @@
 
 A step-by-step plan to stop the restart from costing O(dataset). Today the AOF is the only complete copy of the data, so every start replays all of it. After this plan, each room's snapshot is a real checkpoint, the AOF is a write-ahead log (WAL) that covers only what the checkpoints do not, and a start reads the log tail and loads only the rooms that have records in it.
 
-Phase 1 is done (PER-1 to PER-4). Each remaining step starts only when it is asked for.
+All steps are done (PER-1 to PER-11).
 
 ## Objectives
 
@@ -31,11 +31,11 @@ Phase 1 is done (PER-1 to PER-4). Each remaining step starts only when it is ask
 | PER-4 | Recovery never damages or misreads the AOF | 1. Prerequisites | DONE (#58) |
 | PER-5 | A refused `ROOM` stops the replication batch | 1. Prerequisites | DONE (#60) |
 | PER-6 | Split the AOF into segments | 2. Format | DONE (#61) |
-| PER-7 | Cold files, cold index and tombstones belong to the room | 2. Format | TODO |
-| PER-8 | Snapshots become checkpoints | 2. Format | TODO |
-| PER-9 | Segment retention and full resync for peers | 3. Switch | TODO |
-| PER-10 | Checkpoints replace the AOF rewrite | 3. Switch | TODO |
-| PER-11 | Checkpoint a room in slices | 3. Switch | TODO |
+| PER-7 | Cold files, cold index and tombstones belong to the room | 2. Format | DONE (#63) |
+| PER-8 | Snapshots become checkpoints | 2. Format | DONE (#63) |
+| PER-9 | Segment retention and full resync for peers | 3. Switch | DONE (#64) |
+| PER-10 | Checkpoints replace the AOF rewrite | 3. Switch | DONE (#65) |
+| PER-11 | Checkpoint a room in slices | 3. Switch | DONE (#66) |
 
 The order matters. The prerequisites fix places where the full AOF currently hides a bug; once old log is deleted, those bugs lose data. PER-9 must precede PER-10, because PER-10 removes the file that brings a lagging peer up to date. The restart improves in two stages: PER-8 stops loading sleeping rooms, and PER-10 stops reading the whole history.
 
@@ -207,6 +207,8 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 
 **Files:** `src/storage/eviction_manager.*`, `src/core/room.h`, `src/core/crdt.cpp`, `src/core/rooms.cpp`, `src/core/persistence.cpp`.
 
+**Done (#63).** Added to the plan: replay keeps at most one cold file open, since it activates every room and could run out of descriptors. Nothing is compacted during an AOF rewrite, because the child opened the files of sleeping rooms by name (gone with the child in PER-10). Collecting tombstones skips a room that is busy writing its snapshot, so `REPLFRONTIER` never waits for that I/O.
+
 ### PER-8: Snapshots become checkpoints
 
 **Why:** this is the first half of finding 1. A sleeping room's snapshot already contains everything; it only has to say so.
@@ -229,6 +231,10 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 
 **Files:** `src/storage/snapshot_manager.*`, `src/core/rooms.cpp`, `src/core/persistence.cpp`, `src/storage/eviction_manager.*`, fuzz targets for the new format.
 
+**Done (#63),** in the same pull request as PER-7. Added to the plan: the header has its own checksum, so startup can trust the position without reading the whole file. If the log is gone but snapshots remain, segment numbers continue after the ones they name, otherwise new records would look covered and be lost; a log older than the snapshots stops the start. `COMPACT` covers active rooms only.
+
+Measured in Release, PER-7 against PER-8, 2,000 keys per room: startup with 10 sleeping rooms 19.4 ms before and 9.1 ms after, with 100 rooms 132 ms and 32.5 ms (RSS 48 MB and 8 MB). Hibernating a room takes about 4.4 ms instead of 3 ms. `SET`, `GET` and `COMPACT` are within noise.
+
 ## Phase 3: Switch
 
 ### PER-9: Segment retention and full resync for peers
@@ -247,6 +253,10 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 **Measure:** resync time with many rooms. A peer has 3 active slots and frees one after 10 idle seconds, so this may be slow. It is also true today after every rewrite.
 
 **Files:** `src/storage/replicator.*`, `src/storage/aof_manager.*`, `src/config.*`, `README.md`.
+
+**Done (#64).** Changed from the plan: when the backlog is full, only the oldest segments are deleted, not all of them, and kept segments are deleted as soon as every peer has received them. Records that a sent snapshot covers are skipped in the log, except deletes, whose tombstone may already have been collected. If a snapshot stays unreadable after a second read, only that room's log records are sent. A corrupt or legacy log is never kept for peers.
+
+Measured: resync of an empty peer takes the same as before, 1.4 s for 1 room with 300,000 keys and 75 s for 12 rooms, limited by the peer's 3 active slots.
 
 ### PER-10: Checkpoints replace the AOF rewrite
 
@@ -270,6 +280,10 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 
 **Files:** `src/core/persistence.cpp`, `src/core/rooms.cpp`, `src/storage/aof_manager.*`, `src/storage/snapshot_manager.*`, `main.cpp`, `README.md`, tests of the fork rewrite (`s8`, `s14`, `stab`).
 
+**Done (#65).** Changed from the plan: the log may now start at any segment, so only a gap in the middle refuses the start. While a room's snapshot is unreadable, no segment is deleted; once a checkpoint has deleted segments, a damaged snapshot can no longer be rebuilt from the AOF, so a backup needs the whole directory. The metric `db_aof_base_bytes` became `db_aof_checkpoint_bytes`. The cold index is part of the checkpoint, so its size, and with it the log allowed before the next checkpoint, still grows with the number of cold keys (about 30 bytes each). Two follow-up commits in the same pull request made the new tests independent of disk speed.
+
+Measured in Release after 1,000,000 `SET`s of 100 bytes (205 MB of log), PER-9 against PER-10: startup 0.80 s before and 0.69 s after, with a 20 MB budget 2.36 s and 0.48 s. Log after the load: 70 MB, with the budget 2 MB. Longest pause: 10 ms before and 141 ms after, with the budget 71 ms, so PER-11 was needed.
+
 ### PER-11: Checkpoint a room in slices
 
 **Why:** serializing a whole room in one go blocks every client. STAB-3 removed a pause of about 240 ms caused by walking 1,000,000 keys, and PER-10 can bring one of that order back. **Do this step only if PER-10 measures more than 10 ms.**
@@ -283,6 +297,10 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 
 **Files:** `src/core/persistence.cpp`, `src/storage/eviction_manager.*`, `src/core/database.cpp`.
 
+**Done (#66).** Changed from the plan: one slice per iteration was not enough, because a deep pipeline runs 8,192 commands per iteration and the log grew faster than the copy advanced. The copy gets as much time as the commands before it took, up to 5 ms, or a quarter of their time if they took long. A slice also stops at about 1 MB. RAM, cold index and tombstones are walked in that order, and a resize restarts only the list being walked. At load the last entry wins, and cold storage wins over RAM, so the room fits the memory budget after a crash; expired keys are dropped when a sleeping room wakes. PER-10 builds refuse snapshots with repeated keys.
+
+Measured in Release with 1,000,000 keys, PER-10 against PER-11: longest pause 139 ms before and 6.9 ms after, with a 20 MB budget 74 ms and 2.2 ms. The cost: after a load at full speed, the log peaks at 138 MB instead of 82 MB, and startup takes 0.90 s instead of 0.70 s (0.49 s instead of 0.43 s with the budget). Throughput is within noise.
+
 ## Decisions
 
 | # | Question | Decision (2026-12-16) |
@@ -292,7 +310,7 @@ Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s afte
 | D3 | What happens to segments an offline peer has not received | Kept up to a limit, then deleted, and the peer resyncs |
 | D4 | What happens when a snapshot is corrupt | Only that room is refused; the file is left untouched |
 
-Still open: the default of `SOMNIUM_REPL_BACKLOG_BYTES` (256 MB proposed), to be settled in PER-9.
+The default of `SOMNIUM_REPL_BACKLOG_BYTES` is 256 MB, as proposed (PER-9).
 
 ## Found by the review, not in this plan
 
