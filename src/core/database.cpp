@@ -28,12 +28,16 @@ Database::Database(const Config& cfg)
       eviction(cfg) {
     start_time = std::chrono::steady_clock::now();
 
-    // 1) redare istoric (snapshot-urile se incarca sub prima mutatie a fiecarei camere,
-    //    apoi mutatiile AOF se aplica peste ele: un snapshot vechi nu poate
-    //    suprascrie starea mai noua redata din AOF)
-    clock_.observe(aof.recover([this](const AofRecord& rec) {
-        this->replay_record(rec);
-    }));
+    // 1) camerele cu snapshot sunt inregistrate adormite; redarea sare ce acopera
+    //    snapshot-ul, iar prima inregistrare de dupa el incarca totusi camera
+    uint64_t covered_segment = 0;
+    for (const auto& [name, covered] : SnapshotManager::list()) {
+        find_room(name, true)->logged = covered;
+        covered_segment = std::max(covered_segment, covered.segment);
+    }
+    clock_.observe(aof.recover([this](const AofRecord& rec, const LogPosition end) {
+        this->replay_record(rec, end);
+    }, covered_segment));
 
     // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte se rescriu ca baza.
     //    Esecul opreste pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata

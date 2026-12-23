@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include "../config.h"
+#include "../core/record.h"
 
 // O mutatie persistata: comanda tintita intr-o camera plus starea REZULTATA.
 // Meta-informatia (expirare absoluta, timestamp CRDT, nod) calatoreste cu
@@ -55,7 +56,19 @@ public:
     // neredate raman ca .corrupt.<ts> doar daca rescrierea reuseste. Un fisier care nu
     // poate fi citit sau un segment lipsa opresc procesul, cu toate fisierele neatinse.
     // Intoarce cel mai mare ceas din headere (0 = niciunul).
-    uint64_t recover(const std::function<void(const AofRecord&)>& replay);
+    // Callback-ul primeste si capatul inregistrarii in jurnal; pentru cele dintr-o baza, kInBase.
+    // covered_segment: cel mai mare segment numit de un snapshot. Un jurnal care se opreste
+    // inaintea lui e vechi si opreste procesul; unul disparut continua numerotarea de dupa el,
+    // altfel snapshot-urile ar parea ca acopera inregistrarile noi.
+    uint64_t recover(const std::function<void(const AofRecord&, LogPosition)>& replay, uint64_t covered_segment);
+    // O baza tine starea de la crearea ei. Un snapshot v3 prezent e fie al unei camere adormite
+    // atunci (aceeasi stare), fie mai nou: cele active au fost sterse inainte. Deci orice pozitie
+    // salvata acopera baza, iar {} (v1, v2) nu.
+    static constexpr LogPosition kInBase{0, 1};
+
+    // capatul ultimei inregistrari adaugate. Doar thread-ul de comenzi. Un lot nescris mutat
+    // de o rotatie in segmentul urmator ajunge dupa ea: se reda inca o data, fara efect
+    LogPosition position() const { return {segment_, size_.load(std::memory_order_relaxed) + pending_.size()}; }
 
     // Deschide un segment nou la fiecare pornire: dupa o pana de curent, cel vechi se poate
     // termina inaintea unei pozitii deja salvate, iar inregistrarile noi nu au voie sa o reia.

@@ -1,5 +1,6 @@
 #include "eviction_manager.h"
 #include "fs_util.h"
+#include "snapshot_manager.h"
 #include "../server/metrics.h"
 #include <cstdio>
 #include <cstdlib>
@@ -11,8 +12,8 @@
 
 namespace {
     // generatia e mereu ultima, deci doua camere nu pot avea acelasi fisier
-    std::string cold_path(const Room& room, const uint64_t generation) {
-        return "room_" + room.name + "." + std::to_string(generation) + ".cold";
+    std::string cold_path(const std::string& room, const uint64_t generation) {
+        return "room_" + room + "." + std::to_string(generation) + ".cold";
     }
 
     // deschide fisierul camerei; il creeaza la prima evictare. Unul care ar trebui sa
@@ -22,14 +23,12 @@ namespace {
         ColdFile& c = room.cold;
         if (c.fd < 0) {
             const int create = c.file_bytes == 0 ? O_CREAT | O_TRUNC : 0;
-            c.fd = ::open(cold_path(room, c.generation).c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | create, 0600);
+            c.fd = ::open(cold_path(room.name, c.generation).c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | create, 0600);
         }
         return c.fd >= 0;
     }
 
-    // inregistrare: expire_at(i64) | timestamp_ms(u64) | node_id(u32) | valoare
-    // (lungimea valorii rezulta din lungimea tinuta in index)
-    constexpr size_t kHeader = sizeof(long long) + sizeof(uint64_t) + sizeof(uint32_t);
+    constexpr size_t kHeader = ColdFile::kHeader;
 
     std::string encode(const Record& r) {
         std::string out(kHeader, '\0');
@@ -50,14 +49,45 @@ namespace {
 } // namespace
 
 EvictionManager::EvictionManager(const Config& cfg) : max_keys_per_room(cfg.max_keys), max_bytes(cfg.maxmemory) {
-    // redarea reconstruieste tot; cold.bin e fisierul unic al versiunilor de dinainte de PER-7
+    ::unlink("cold.bin"); // fisierul unic al versiunilor de dinainte de PER-7
+    constexpr std::string_view prefix = "room_", suffix = ".cold";
     std::error_code ec;
-    std::vector<std::string> old{"cold.bin"};
     for (std::filesystem::directory_iterator it(".", ec), end; !ec && it != end; it.increment(ec)) {
-        std::string name = it->path().filename().string();
-        if (name.starts_with("room_") && name.ends_with(".cold")) old.push_back(std::move(name));
+        const std::string file = it->path().filename().string();
+        if (!file.starts_with(prefix) || !file.ends_with(suffix)) continue;
+        const std::string id = file.substr(prefix.size(), file.size() - prefix.size() - suffix.size());
+        const size_t dot = id.rfind('.');
+        uint64_t generation = 0;
+        if (dot == std::string::npos || !fsutil::parse_u64(id.substr(dot + 1), &generation)) continue;
+        // ce generatie numeste snapshot-ul se stie sigur abia dupa verificarea sumei lui
+        leftovers[id.substr(0, dot)].push_back(generation);
     }
-    for (const std::string& name : old) ::unlink(name.c_str());
+    std::erase_if(leftovers, [](const auto& entry) {
+        if (SnapshotManager::has_snapshot(entry.first)) return false;
+        for (const uint64_t g : entry.second) ::unlink(cold_path(entry.first, g).c_str());
+        return true;
+    });
+}
+
+bool EvictionManager::sync(Room& room) {
+    return room.cold.index.empty() || (open_cold(room) && fsutil::sync_fd(room.cold.fd));
+}
+
+void EvictionManager::saved(Room& room, const uint64_t generation) {
+    ColdFile& c = room.cold;
+    if (c.saved_generation != 0 && c.saved_generation != generation && c.saved_generation != c.generation) {
+        ::unlink(cold_path(room.name, c.saved_generation).c_str());
+    }
+    c.saved_generation = generation;
+}
+
+void EvictionManager::loaded(const Room& room) {
+    const auto it = leftovers.find(room.name);
+    if (it == leftovers.end()) return;
+    for (const uint64_t g : it->second) {
+        if (g != room.cold.saved_generation) ::unlink(cold_path(room.name, g).c_str());
+    }
+    leftovers.erase(it);
 }
 
 void EvictionManager::close(Room& room) {
@@ -137,7 +167,7 @@ std::optional<Record> EvictionManager::take(Room& room, const std::string& key) 
 bool EvictionManager::for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn) {
     const ColdFile& c = room.cold;
     if (c.index.empty()) return true;
-    const int fd = c.fd >= 0 ? c.fd : ::open(cold_path(room, c.generation).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = c.fd >= 0 ? c.fd : ::open(cold_path(room.name, c.generation).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     bool ok = fd >= 0;
     std::string raw;
     for (auto it = c.index.begin(); ok && it != c.index.end(); ++it) {
@@ -153,7 +183,7 @@ long long EvictionManager::compact(Room& room, const long long now_ms) {
     ColdFile& c = room.cold;
     if (c.file_bytes == 0) return 0;
     c.retry_at = c.file_bytes + kAutoCompactMin; // un disc plin nu reincearca la fiecare comanda
-    const std::string next = cold_path(room, c.generation + 1);
+    const std::string next = cold_path(room.name, c.generation + 1);
     const int out = ::open(next.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600); // devine fd
     if (out < 0) {
         fprintf(stderr, "Compactare: nu pot crea %s: %s\n", next.c_str(), strerror(errno));
@@ -191,11 +221,12 @@ long long EvictionManager::compact(Room& room, const long long now_ms) {
     }
 
     close(room);
-    ::unlink(cold_path(room, c.generation).c_str());
+    if (c.generation != c.saved_generation) ::unlink(cold_path(room.name, c.generation).c_str());
     const uint64_t reclaimed = c.file_bytes - size;
     global_metrics.cold_file_bytes.fetch_sub(reclaimed, std::memory_order_relaxed);
     global_metrics.cold_obsolete_bytes.fetch_sub(c.obsolete_bytes, std::memory_order_relaxed);
     global_metrics.cold_reclaimed_bytes.fetch_add(reclaimed, std::memory_order_relaxed);
-    c = {.index = std::move(fresh), .fd = out, .generation = c.generation + 1, .file_bytes = size};
+    c = {.index = std::move(fresh), .fd = out, .generation = c.generation + 1,
+         .saved_generation = c.saved_generation, .file_bytes = size};
     return static_cast<long long>(reclaimed);
 }

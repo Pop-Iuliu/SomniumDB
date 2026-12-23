@@ -37,8 +37,11 @@ struct Version {
 };
 
 // cold storage-ul camerei (eviction_manager.h): fisierul room_<nume>.<generatie>.cold
-// si indexul lui, care ramane in RAM si cat camera doarme
+// si indexul lui; cat camera doarme, indexul e doar in snapshot
 struct ColdFile {
+    // inregistrare: expire_at(i64) | timestamp_ms(u64) | node_id(u32) | valoare
+    // (lungimea valorii rezulta din lungimea tinuta in index)
+    static constexpr size_t kHeader = sizeof(long long) + sizeof(uint64_t) + sizeof(uint32_t);
     struct Ref {
         uint64_t off;
         uint64_t len;
@@ -46,6 +49,7 @@ struct ColdFile {
     std::unordered_map<std::string, Ref> index;
     int fd = -1; // deschis la prima folosire, doar cat camera e activa
     uint64_t generation = 1; // compactarea o scrie pe urmatoarea
+    uint64_t saved_generation = 0; // cea numita de snapshot-ul de pe disc (0 = niciuna): nu se sterge
     uint64_t file_bytes = 0;
     uint64_t obsolete_bytes = 0;
     uint64_t retry_at = 0; // marimea de la care se reincearca o compactare esuata
@@ -60,6 +64,12 @@ public:
     std::atomic<RoomState> state{RoomState::Sleeping};
     size_t bytes = 0; // octetii rezidenti estimati, sub room_mutex
     ColdFile cold;
+    // PER-8: toate inregistrarile camerei pana aici sunt in starea ei (activa) sau in
+    // snapshot (adormita); {} = camera n-a avut inca un snapshot
+    LogPosition logged;
+    // snapshot ilizibil la pornire: camera ramane refuzata, fiindca inregistrarile ei din
+    // jurnal au fost sarite
+    bool unreadable = false;
     // S13: delete markers versionate, doar cu replicare. Unul se uita cand versiunea lui e
     // sub watermark: minimul frontierelor primite de la toti peer-ii (Wuu & Bernstein, PODC 1984)
     std::unordered_map<std::string, Version> tombstones;

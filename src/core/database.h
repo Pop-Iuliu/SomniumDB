@@ -62,8 +62,8 @@ private:
     std::shared_ptr<Room> find_room(const std::string& name, bool create);
 
     // ambele presupun room_mutex prins. activate: nullptr = camera activa, altfel
-    // eroarea RESP (buget plin, snapshot ilizibil). La recovery bugetul nu conteaza
-    // si un snapshot ilizibil e sarit: redarea nu pierde mutatii, AOF-ul le are pe toate.
+    // eroarea RESP (buget plin, snapshot ilizibil). La recovery bugetul nu conteaza, iar
+    // o camera cu snapshot ilizibil ramane refuzata pana la restart (Room::unreadable).
     // hibernate: false = snapshot esuat, camera ramane activa si citibila.
     const char* activate(Room& room, bool recovery = false);
     bool hibernate(Room& room);
@@ -96,7 +96,8 @@ private:
     // replay verbatim al unei mutatii persistate: aplica starea rezultata
     // (valoare, expirare, versiune CRDT) asa cum a fost serializata, fara sa
     // regenereze timestampuri sau sa re-evalueze comanda
-    void replay_record(const AofRecord& rec);
+    // PER-8: o inregistrare pe care snapshot-ul camerei adormite o acopera se sare
+    void replay_record(const AofRecord& rec, LogPosition end);
     void apply_record(const AofRecord& rec, const std::string& command, Room& room); // room_mutex prins
 
     // AOF rescris ca stare curenta, sincron (migrarea v1/v2 la pornire)
@@ -107,7 +108,7 @@ private:
     void finish_background_rewrite(); // la inceputul fiecarei comenzi
     // starea curenta ca inregistrari AOF; lock = false in copilul fork-ului
     bool dump_state(const std::function<bool(const AofRecord&)>& write, bool lock);
-    void discard_active_snapshots();
+    bool discard_active_snapshots(); // false = unul a ramas pe disc
     std::atomic<pid_t> rewrite_child_{0}; // copilul care scrie instantaneul, 0 = niciunul
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate

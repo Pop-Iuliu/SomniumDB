@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include "../core/record.h"
 #include "../config.h"
 #include "../core/pool_allocator.h"
@@ -17,9 +18,10 @@
 // O cheie e fie in RAM, fie in index, niciodata in ambele: reincarcarea o scoate din
 // index, deci un DEL sau o expirare in RAM nu pot invia o valoare veche de pe disc.
 //
-// Fisierele traiesc cat procesul: la pornire le stergem, iar redarea AOF-ului
-// le reconstruieste evictand peste buget, ca o comanda live. De aceea nu sunt
-// necesari markeri de stergere pe disc. Tot ce primeste o camera presupune room_mutex prins.
+// Snapshot-ul camerei tine indexul (PER-8), deci fisierul pe care il numeste ramane neschimbat
+// pana la octetul acoperit: evictarile de dupa el se adauga la capat, iar compactarea scrie
+// alta generatie. Fisierul unei camere fara snapshot se sterge la pornire, iar redarea il
+// reconstruieste. Tot ce primeste o camera presupune room_mutex prins.
 class EvictionManager {
 public:
     explicit EvictionManager(const Config& cfg);
@@ -60,12 +62,21 @@ public:
     // inchide descriptorul; urmatoarea folosire il redeschide
     static void close(Room& room);
 
+    // PER-8, in jurul snapshot-ului. sync: valorile cold pe disc inainte ca indexul sa le
+    // numeasca. saved: snapshot-ul de pe disc numeste acum `generation` (0 = nu mai exista),
+    // deci cea numita inainte se poate sterge. loaded: la fel, dupa o incarcare la care au
+    // ramas alte generatii pe disc (crash in timpul unei compactari sau hibernari)
+    static bool sync(Room& room);
+    static void saved(Room& room, uint64_t generation);
+    void loaded(const Room& room);
+
     // fiecare cheie din cold storage-ul camerei, cu inregistrarea ei (rescrierea AOF);
     // false = o citire a esuat. Nu schimba camera: merge si pe una adormita, si in copilul fork-ului
     static bool for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn);
 
 private:
     CountMinSketch cms;
+    std::unordered_map<std::string, std::vector<uint64_t>> leftovers; // camera -> generatiile gasite la pornire
     static constexpr uint64_t kAutoCompactMin = 64ull << 20; // ca SOMNIUM_AOF_REWRITE_MIN_BYTES
     uint64_t max_keys_per_room; // SOMNIUM_MAX_KEYS
     uint64_t max_bytes;         // SOMNIUM_MAXMEMORY; 0 = fara limita

@@ -25,12 +25,13 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
         // ponytail: cheile de dinainte ale unei comenzi multi-cheie raman schimbate
         reply = "-ERR cold storage read error\r\n";
     }
+    if (cmd.scope == Command::Scope::Write) room->logged = aof.position();
 
     // evictare o singura data, dupa comanda: acopera scrierile, dar si cheile
     // reincarcate din cold storage de citiri (raspunsul e deja construit)
     eviction.evict_despised_keys(*room, record_pool);
     // evictarea e cea care creste fisierul cold (STAB-2). Nu in timpul rescrierii AOF: copilul
-    // deschide dupa nume fisierele camerelor adormite la fork, iar compactarea le sterge
+    // poate deschide dupa nume fisierul unei camere, iar compactarea il sterge
     if (rewrite_child_ == 0 && EvictionManager::compact_due(room->cold)) {
         EvictionManager::compact(*room, get_current_time_ms());
     }

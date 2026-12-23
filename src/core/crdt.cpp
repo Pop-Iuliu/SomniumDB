@@ -1,6 +1,6 @@
 // Versiuni CRDT si tombstone-uri: merge-uri si stergeri replicate, colectarea (S13).
 // Tombstone-urile sunt ale camerei, sub room_mutex; frontierele le atinge doar thread-ul
-// de comenzi, singurul care scrie si watermark-ul.
+// de comenzi, singurul care scrie si watermark-ul (si la trezirea unei camere, din snapshot).
 #include "database.h"
 #include "../server/metrics.h"
 #include "../storage/fs_util.h"

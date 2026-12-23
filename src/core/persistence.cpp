@@ -17,8 +17,7 @@
 // ponytail: sincron pe thread-ul de comenzi; rescriere in fundal cand pauza se masoara
 bool Database::rewrite_aof() {
     if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return false;
-    discard_active_snapshots();
-    if (!dump_state([this](const AofRecord& rec) { return aof.append_rewrite(rec); }, true)) {
+    if (!discard_active_snapshots() || !dump_state([this](const AofRecord& rec) { return aof.append_rewrite(rec); }, true)) {
         aof.abort_rewrite();
         printf("AOF: rescrierea a esuat; fisierul vechi ramane in uz\n");
         return false;
@@ -27,13 +26,18 @@ bool Database::rewrite_aof() {
 }
 
 // noul AOF nu mai contine DEL-urile: un snapshot ramas de la ultima trezire a unei
-// camere active s-ar incarca la replay si ar invia cheile sterse de atunci
-void Database::discard_active_snapshots() {
+// camere active s-ar incarca la replay si ar invia cheile sterse de atunci. Stergerile ajung
+// pe disc inaintea bazei, altfel un snapshot vechi ar parea ca o acopera (AOFManager::kInBase)
+bool Database::discard_active_snapshots() {
     std::shared_lock rooms_lock(rooms_mutex);
     for (const auto& [name, room] : rooms) {
         std::lock_guard room_lock(room->room_mutex);
-        if (room->state != RoomState::Sleeping) SnapshotManager::discard(name);
+        if (room->state == RoomState::Sleeping) continue;
+        if (!SnapshotManager::discard(name)) return false;
+        EvictionManager::saved(*room, 0);
     }
+    fsutil::sync_dir();
+    return true;
 }
 
 // camerele active din RAM, cele adormite din snapshot (citit intr-o camera
@@ -51,22 +55,23 @@ bool Database::dump_state(const std::function<bool(const AofRecord&)>& write, co
             const auto emit = [&](const std::string& key, const Record& r) {
                 if (ok && !r.expired(now)) ok = write({name, {"SET", key, r.value}, r.expire_at, r.timestamp_ms, r.node_id});
             };
+            Room snapshot(name);
+            snapshot.logged = room->logged;
+            const Room* source = room.get();
             if (room->state == RoomState::Sleeping) {
-                Room snapshot(name);
-                if (SnapshotManager::wakeup_room(snapshot, record_pool) == SnapshotManager::Wake::Unreadable) {
-                    ok = false; // snapshot ilizibil: AOF-ul vechi ramane singura copie
+                uint64_t unused = 0;
+                if (room->unreadable || SnapshotManager::wakeup_room(snapshot, record_pool, &unused) ==
+                                            SnapshotManager::Wake::Unreadable) {
+                    return false; // jurnalul vechi ramane singura copie
                 }
-                for (const auto& [key, r] : snapshot.keys) {
-                    emit(key, *r);
-                    record_pool.destroy(r);
-                }
-            } else {
-                for (const auto& [key, r] : room->keys) emit(key, *r);
+                source = &snapshot;
             }
-            if (ok && !EvictionManager::for_each(*room, emit)) ok = false;
-            for (const auto& [key, v] : room->tombstones) {
+            for (const auto& [key, r] : source->keys) emit(key, *r);
+            if (ok && !EvictionManager::for_each(*source, emit)) ok = false;
+            for (const auto& [key, v] : source->tombstones) {
                 if (ok) ok = write({name, {"DEL", key}, 0, v.ts, v.node});
             }
+            for (const auto& [key, r] : snapshot.keys) record_pool.destroy(r);
             if (!ok) return false;
         }
     }
@@ -77,7 +82,10 @@ std::string Database::start_background_rewrite() {
     if (rewrite_child_ > 0) return "-ERR AOF rewrite already in progress\r\n";
     // ce se scrie dupa fork ajunge in segmentul nou, deci peste instantaneu la redare
     if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return "-ERR AOF rewrite failed, previous AOF kept\r\n";
-    discard_active_snapshots();
+    if (!discard_active_snapshots()) {
+        aof.abort_rewrite();
+        return "-ERR AOF rewrite failed, previous AOF kept\r\n";
+    }
 
     pid_t pid;
     {
@@ -130,28 +138,34 @@ void Database::finish_background_rewrite() {
     printf("AOF: rescrierea in fundal a esuat; fisierul vechi ramane in uz\n");
 }
 
-void Database::replay_record(const AofRecord& rec) {
+void Database::replay_record(const AofRecord& rec, const LogPosition end) {
     if (rec.args.empty()) return;
+
+    // Recovery-ul trece peste bugetul de camere active: redarea nu are voie sa piarda mutatii.
+    const std::shared_ptr<Room> room = find_room(rec.room, true);
+    std::unique_lock room_lock(room->room_mutex);
+    // camera adormita: snapshot-ul acopera inregistrarea, sau se incarca acum si mutatiile de
+    // dupa el se aplica peste el, in ordinea istorica. Una ilizibila nu primeste nimic (D4)
+    if ((room->state == RoomState::Sleeping && end <= room->logged) || activate(*room, true)) {
+        clock_.observe(hlc::normalize(rec.timestamp_ms)); // scrierile locale depasesc istoricul si asa
+        return;
+    }
+    room->logged = end;
 
     std::string command = rec.args[0];
     std::ranges::transform(command, command.begin(), ::toupper);
+    apply_record(rec, command, *room);
+    // STAB-1: bugetul (SOMNIUM_MAX_KEYS, SOMNIUM_MAXMEMORY) se respecta si in timpul redarii
+    eviction.evict_despised_keys(*room, record_pool);
+    room_lock.unlock();
 
-    // camera adormita: snapshot-ul (mai vechi) se incarca acum, sub lock-ul ei,
-    // si mutatiile din AOF se aplica peste el in ordinea istorica. Recovery-ul
-    // trece peste bugetul de camere active: redarea nu are voie sa piarda mutatii.
-    const std::shared_ptr<Room> room = find_room(rec.room, true);
-    // redarea tine active toate camerele: un singur fisier cold deschis, altfel
-    // mii de camere peste buget ar epuiza descriptorii
+    // redarea tine active toate camerele pe care le incarca: un singur fisier cold deschis,
+    // altfel mii de camere peste buget ar epuiza descriptorii
     if (replayed_ && replayed_ != room) {
         std::lock_guard previous(replayed_->room_mutex);
         EvictionManager::close(*replayed_);
     }
     replayed_ = room;
-    std::lock_guard room_lock(room->room_mutex);
-    activate(*room, true);
-    apply_record(rec, command, *room);
-    // STAB-1: bugetul (SOMNIUM_MAX_KEYS, SOMNIUM_MAXMEMORY) se respecta si in timpul redarii
-    eviction.evict_despised_keys(*room, record_pool);
 }
 
 void Database::apply_record(const AofRecord& rec, const std::string& command, Room& room) {

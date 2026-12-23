@@ -3,6 +3,13 @@
 #include <cstdint>
 #include <string>
 
+// o pozitie in jurnal: capatul unei inregistrari, (numarul segmentului, offset)
+struct LogPosition {
+    uint64_t segment = 0;
+    uint64_t offset = 0;
+    auto operator<=>(const LogPosition&) const = default;
+};
+
 struct Record {
     std::string value;
     long long expire_at;
