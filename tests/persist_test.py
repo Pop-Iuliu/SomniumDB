@@ -497,6 +497,16 @@ def replayed(srv):
     return int(line.split(b":")[1].split()[0])
 
 
+def log_size(srv):
+    total = 0
+    for path in aof_paths(srv.workdir):
+        try:
+            total += os.path.getsize(path)
+        except FileNotFoundError:
+            pass  # sters de checkpoint dupa listare
+    return total
+
+
 def sec_bounded_log(check):
     limit = 200000
     srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "50",
@@ -512,7 +522,7 @@ def sec_bounded_log(check):
                 c.s.sendall(b"".join(cmds))
                 for _ in cmds:
                     c.read_reply()
-                biggest = max(biggest, sum(os.path.getsize(p) for p in aof_paths(srv.workdir) if os.path.exists(p)))
+                biggest = max(biggest, log_size(srv))
             total = keys
             wait_rewrite(c)
             check(f"PER-10: scrieri continue in default, {keys} chei: jurnalul ramane marginit",
