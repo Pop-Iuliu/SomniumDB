@@ -29,8 +29,8 @@ Phase 1 is done (PER-1 to PER-4). Each remaining step starts only when it is ask
 | PER-2 | A room wakes completely or not at all | 1. Prerequisites | DONE (#56) |
 | PER-3 | A cold read error is not a missing key | 1. Prerequisites | DONE (#57) |
 | PER-4 | Recovery never damages or misreads the AOF | 1. Prerequisites | DONE (#58) |
-| PER-5 | A refused `ROOM` stops the replication batch | 1. Prerequisites | TODO |
-| PER-6 | Split the AOF into segments | 2. Format | TODO |
+| PER-5 | A refused `ROOM` stops the replication batch | 1. Prerequisites | DONE (#60) |
+| PER-6 | Split the AOF into segments | 2. Format | DONE (#61) |
 | PER-7 | Cold files, cold index and tombstones belong to the room | 2. Format | TODO |
 | PER-8 | Snapshots become checkpoints | 2. Format | TODO |
 | PER-9 | Segment retention and full resync for peers | 3. Switch | TODO |
@@ -165,6 +165,8 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 
 **Files:** `src/storage/replicator.cpp`, `tests/persist_test.py`.
 
+**Done (#60):** as planned. Measured on the catch-up of 20,000 `SET`s: 0.26 s before and after with one room; 0.27 s before and 3.94 s after with two rooms alternating on every write, since each room change now waits for the peer. PER-9 visits every room, so its resync must send one room at a time.
+
 ## Phase 2: Format
 
 ### PER-6: Split the AOF into segments
@@ -184,6 +186,10 @@ No. A log alone always has to be replayed from the beginning. What bounds a rest
 **Done when:** a data directory from `main` starts and keeps every key; `SIGKILL` between any two of rotation, base rename and deletion loses nothing and revives nothing; a peer that is up to date receives nothing again after a rewrite.
 
 **Files:** `src/storage/aof_manager.*`, `src/core/persistence.cpp`, `src/storage/replicator.*`, `README.md`, tests that name `appendonly.aof`.
+
+**Done (#61).** Changed from the plan: file names and their order live in a new `src/storage/aof_files.h`, shared by the AOF manager and the replicator. The saved position is `<file name> <offset>`, because a peer can also be inside a base file; an old `inode offset` state restarts from the beginning, so each peer receives the whole log once after the upgrade. The replicator keeps its current file open, so a peer that is mid-segment during a rewrite finishes it. After a failed write the partial record is cut when the segment is reopened, so an append no longer waits for a rewrite. A segment that cannot be created at startup is created at the first write. The crash points are tested by rebuilding each on-disk state from real files, not by timing a `SIGKILL`.
+
+Measured in Release: startup with 1,000,000 keys 0.775 s before and 0.803 s after, within noise; pipelined `SET` unchanged. `REWRITEAOF` answers in 42 ms instead of 2.7 ms right after 300,000 `SET`s, most likely because the `fdatasync` before the new segment runs on the command thread. PER-10 rotates in the same way, so it has the same pause.
 
 ### PER-7: Cold files, cold index and tombstones belong to the room
 
