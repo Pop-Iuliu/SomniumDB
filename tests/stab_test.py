@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from common import REPO, Client, Server, report, resp_cmd, run_with_retry, wait_until
+from common import cold_size, REPO, Client, Server, report, resp_cmd, run_with_retry, wait_until
 
 ENV = {"SOMNIUM_NO_METRICS": "1", "SOMNIUM_AOF_SYNC": "no"}
 UNLIMITED = resource.RLIM_INFINITY
@@ -133,7 +133,7 @@ def sec_aof_open_failure(check):
 
 def sec_torn_cold(check):
     # SOMNIUM_MAX_KEYS=0: dupa fiecare comanda toate cheile camerei pleaca in cold storage,
-    # deci GET-urile cresc cold.bin fara sa creasca AOF-ul
+    # deci GET-urile cresc fisierul cold fara sa creasca AOF-ul
     srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
     try:
         srv.start()
@@ -145,9 +145,9 @@ def sec_torn_cold(check):
         for _ in range(3):
             for k in keys:
                 c.cmd("GET", k)
-        cold = size(srv, "cold.bin")
-        check("pregatire: cold.bin mai mare decat AOF-ul", cold > size(srv, "appendonly.1.aof") + 40000)
-        limit_file_size(srv, cold + 20000)  # urmatoarea evictare ajunge partial in cold.bin
+        cold = cold_size(srv.workdir)
+        check("pregatire: fisierul cold mai mare decat AOF-ul", cold > size(srv, "appendonly.1.aof") + 40000)
+        limit_file_size(srv, cold + 20000)  # urmatoarea evictare ajunge partial in fisierul cold
         for k in keys[:3]:
             c.cmd("GET", k)
         limit_file_size(srv, UNLIMITED)
@@ -231,7 +231,7 @@ def sec_replay_budget(check):
 COMPACT_MIN = 64 << 20  # kAutoCompactMin, src/storage/eviction_manager.h
 CHURN_KEYS = [f"c{i}" for i in range(10)]
 churn_value = lambda k: f"{k}-".encode() * 33000  # ~100 KB
-CHURN_LIVE = sum(len(churn_value(k)) + 20 for k in CHURN_KEYS)  # inregistrarile vii din cold.bin
+CHURN_LIVE = sum(len(churn_value(k)) + 20 for k in CHURN_KEYS)  # inregistrarile vii din fisierul cold
 
 
 def fill(c):
@@ -241,19 +241,19 @@ def fill(c):
 
 def churn(c, srv, gets):
     # cu SOMNIUM_MAX_KEYS=0 fiecare GET reincarca o cheie si o evicteaza la loc: o
-    # inregistrare noua in cold.bin, cea veche devine obsoleta. Intoarce cheile citite
-    # gresit si cea mai mare marime a cold.bin vazuta intre loturi.
+    # inregistrare noua in fisierul cold, cea veche devine obsoleta. Intoarce cheile citite
+    # gresit si cea mai mare marime a fisierul cold vazuta intre loturi.
     wrong, peak = set(), 0
     for start in range(0, gets, 50):
         batch = [CHURN_KEYS[i % len(CHURN_KEYS)] for i in range(start, min(start + 50, gets))]
         c.s.sendall(b"".join(resp_cmd("GET", k) for k in batch))
         wrong |= {k for k in batch if c.read_reply() != ("bulk", churn_value(k))}
-        peak = max(peak, size(srv, "cold.bin"))
+        peak = max(peak, cold_size(srv.workdir))
     return wrong, peak
 
 
 def sec_cold_autocompact(check):
-    # STAB-2: cold.bin se compacteaza singur, fara COMPACT
+    # STAB-2: fisierul cold se compacteaza singur, fara COMPACT
     srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "0"})
     try:
         srv.start()
@@ -261,7 +261,7 @@ def sec_cold_autocompact(check):
         fill(c)
         wrong, peak = churn(c, srv, 2000)  # ~200 MB de evictari, de trei ori minimul
         check("churn: fiecare cheie isi citeste valoarea", not wrong, sorted(wrong))
-        check("churn: cold.bin sub 2 x datele vii + minimul", peak <= 2 * CHURN_LIVE + COMPACT_MIN, peak)
+        check("churn: fisierul cold sub 2 x datele vii + minimul", peak <= 2 * CHURN_LIVE + COMPACT_MIN, peak)
         c.close()
     finally:
         srv.cleanup()
@@ -270,7 +270,7 @@ def sec_cold_autocompact(check):
 def sec_cold_autocompact_failure(check):
     srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
     try:
-        tmp = os.path.join(srv.workdir, "cold.bin.tmp")
+        tmp = os.path.join(srv.workdir, "room_default.2.cold")
         os.mkdir(tmp)  # injectie, ca in tests/s1_test.py: compactarea nu poate crea fisierul
         srv.start()
         c = Client(srv)
@@ -278,13 +278,13 @@ def sec_cold_autocompact_failure(check):
         wrong, _ = churn(c, srv, 1000)  # ~100 MB: o singura data peste minim
         log = b"".join(open(os.path.join(srv.workdir, f), "rb").read()
                        for f in os.listdir(srv.workdir) if f.startswith("server."))
-        attempts = log.count(b"nu pot crea cold.bin.tmp")
+        attempts = log.count(b"nu pot crea room_default.2.cold")
         check("compactare esuata: cheile isi citesc valoarea", not wrong, sorted(wrong))
         check("compactare esuata: fara reincercare la fiecare comanda", attempts == 1, attempts)
         os.rmdir(tmp)
         wrong, _ = churn(c, srv, 1000)  # fisierul mai creste cu minimul: reincercarea reuseste
         check("cauza inlaturata: compactarea reia, cheile isi citesc valoarea",
-              not wrong and size(srv, "cold.bin") <= 2 * CHURN_LIVE + COMPACT_MIN, size(srv, "cold.bin"))
+              not wrong and cold_size(srv.workdir) <= 2 * CHURN_LIVE + COMPACT_MIN, cold_size(srv.workdir))
         c.close()
     finally:
         srv.cleanup()

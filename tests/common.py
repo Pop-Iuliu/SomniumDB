@@ -176,6 +176,11 @@ def read_aof(workdir):
     return data
 
 
+def cold_size(workdir):
+    """Octetii din cold storage, toate camerele (room_<nume>.<generatie>.cold)."""
+    return sum(os.path.getsize(os.path.join(workdir, f)) for f in os.listdir(workdir) if f.endswith(".cold"))
+
+
 def resp_cmd(*args):
     raw = [b"*%d\r\n" % len(args)]
     for a in args:

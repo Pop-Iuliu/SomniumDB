@@ -25,22 +25,26 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
         // ponytail: cheile de dinainte ale unei comenzi multi-cheie raman schimbate
         reply = "-ERR cold storage read error\r\n";
     }
+    if (cmd.scope == Command::Scope::Write) room->logged = aof.position();
 
     // evictare o singura data, dupa comanda: acopera scrierile, dar si cheile
     // reincarcate din cold storage de citiri (raspunsul e deja construit)
     eviction.evict_despised_keys(*room, record_pool);
-    // evictarea e cea care creste cold.bin (STAB-2)
-    if (eviction.compact_due()) eviction.compact(get_current_time_ms());
+    // evictarea e cea care creste fisierul cold (STAB-2). Nu in timpul rescrierii AOF: copilul
+    // poate deschide dupa nume fisierul unei camere, iar compactarea il sterge
+    if (rewrite_child_ == 0 && EvictionManager::compact_due(room->cold)) {
+        EvictionManager::compact(*room, get_current_time_ms());
+    }
     return reply;
 }
 
-std::string Database::handle_get(const std::string& room_name, Room& room, const std::vector<std::string>& args) {
+std::string Database::handle_get(Room& room, const std::vector<std::string>& args) {
     if (args.size() != 2) {
         return "-ERR Wrong number of arguments for GET\r\n";
     }
 
     global_metrics.total_gets.fetch_add(1, std::memory_order_relaxed);
-    const Record* r = lookup(room_name, room, args[1]);
+    const Record* r = lookup(room, args[1]);
     if (!r) return nil();
 
     eviction.record_access(args[1]);
@@ -81,12 +85,12 @@ std::string Database::handle_set(const std::string& room_name, Room& room, const
 
     // conditia vede starea logica (cold storage inclus, expiratele absente);
     // o conditie esuata nu produce nicio mutatie, deci nimic in AOF
-    Record* r = lookup(room_name, room, key);
+    Record* r = lookup(room, key);
     if ((nx && r) || (xx && !r)) return nil();
-    const uint64_t version = clock_.next(now_ms, r ? r->timestamp_ms : tomb_ts(room_name, key));
+    const uint64_t version = clock_.next(now_ms, r ? r->timestamp_ms : tomb_ts(room, key));
     if (!r) {
         r = insert(room, key);
-        clear_tomb(room_name, key);
+        clear_tomb(room, key);
     }
     set_value(room, r, args[2]);
     r->expire_at = expire_at; // un SET simplu sterge si TTL-ul vechi
@@ -109,15 +113,15 @@ std::string Database::handle_mset(const std::string& room_name, Room& room, cons
 
     uint64_t overwritten = 0;
     for (size_t i = 1; i < args.size(); i += 2) {
-        const Record* r = lookup(room_name, room, args[i]);
-        overwritten = std::max(overwritten, r ? r->timestamp_ms : tomb_ts(room_name, args[i]));
+        const Record* r = lookup(room, args[i]);
+        overwritten = std::max(overwritten, r ? r->timestamp_ms : tomb_ts(room, args[i]));
     }
     const uint64_t version = clock_.next(get_current_time_ms(), overwritten);
     for (size_t i = 1; i < args.size(); i += 2) {
-        Record* r = lookup(room_name, room, args[i]);
+        Record* r = lookup(room, args[i]);
         if (!r) {
             r = insert(room, args[i]);
-            clear_tomb(room_name, args[i]);
+            clear_tomb(room, args[i]);
         }
         set_value(room, r, args[i + 1]);
         r->expire_at = 0; // ca la SET simplu: TTL-ul vechi dispare
@@ -131,14 +135,14 @@ std::string Database::handle_mset(const std::string& room_name, Room& room, cons
     return "+OK\r\n";
 }
 
-std::string Database::handle_mget(const std::string& room_name, Room& room, const std::vector<std::string>& args) {
+std::string Database::handle_mget(Room& room, const std::vector<std::string>& args) {
     if (args.size() < 2) {
         return "-ERR Wrong number of arguments for MGET\r\n";
     }
 
     std::string out = "*" + std::to_string(args.size() - 1) + "\r\n";
     for (size_t i = 1; i < args.size(); ++i) {
-        const Record* r = lookup(room_name, room, args[i]);
+        const Record* r = lookup(room, args[i]);
         if (!r) {
             out += nil();
             continue;
@@ -153,13 +157,13 @@ std::string Database::handle_mget(const std::string& room_name, Room& room, cons
 }
 
 // EXISTS key [key ...]: cheile repetate se numara de fiecare data, ca la Redis
-std::string Database::handle_exists(const std::string& room_name, Room& room, const std::vector<std::string>& args) {
+std::string Database::handle_exists(Room& room, const std::vector<std::string>& args) {
     if (args.size() < 2) {
         return "-ERR Wrong number of arguments for EXISTS\r\n";
     }
 
     size_t found = 0;
-    for (size_t i = 1; i < args.size(); ++i) found += lookup(room_name, room, args[i]) != nullptr;
+    for (size_t i = 1; i < args.size(); ++i) found += lookup(room, args[i]) != nullptr;
     return ":" + std::to_string(found) + "\r\n";
 }
 
@@ -195,7 +199,7 @@ std::string Database::handle_expire(const std::string& room_name, Room& room, co
         expire_at = now_ms + n * scale;
     }
 
-    Record* r = lookup(room_name, room, args[1]);
+    Record* r = lookup(room, args[1]);
     if (!r || (!scale && r->expire_at == 0)) return ":0\r\n";
 
     // ca Redis 7: o cheie fara termen are un TTL infinit, deci GT nu se aplica
@@ -218,13 +222,13 @@ std::string Database::handle_expire(const std::string& room_name, Room& room, co
 }
 
 // TTL/PTTL: -2 cheie absenta, -1 cheie persistenta
-std::string Database::handle_ttl(const std::string& room_name, Room& room, const std::vector<std::string>& args,
+std::string Database::handle_ttl(Room& room, const std::vector<std::string>& args,
                                  const bool millis) {
     if (args.size() != 2) {
         return "-ERR Wrong number of arguments for " + args[0] + "\r\n";
     }
 
-    const Record* r = lookup(room_name, room, args[1]);
+    const Record* r = lookup(room, args[1]);
     if (!r) return ":-2\r\n";
     if (r->expire_at == 0) return ":-1\r\n";
 
@@ -243,13 +247,13 @@ std::string Database::handle_del(const std::string& room_name, Room& room, const
     for (size_t i = 1; i < args.size(); ++i) {
         // lookup aduce si cheile din cold storage: stergerea le scoate din ambele
         const std::string& key = args[i];
-        const Record* r = lookup(room_name, room, key);
+        const Record* r = lookup(room, key);
         if (!r) continue;
 
         // stergerea e o scriere versionata: peste versiunea cheii, deci castiga pe orice nod
         const Version v{clock_.next(get_current_time_ms(), r->timestamp_ms), local_node_id};
         erase(room, room.keys.find(key));
-        set_tomb(room_name, key, v);
+        set_tomb(room, key, v);
         aof.append(room_name, {"DEL", key}, 0, v.ts, v.node);
         ++deleted;
     }

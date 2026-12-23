@@ -1,6 +1,6 @@
 // Versiuni CRDT si tombstone-uri: merge-uri si stergeri replicate, colectarea (S13).
-// Tombstone-urile, frontierele si watermark-ul nu au lock propriu: le atinge doar
-// thread-ul de comenzi.
+// Tombstone-urile sunt ale camerei, sub room_mutex; frontierele le atinge doar thread-ul
+// de comenzi, singurul care scrie si watermark-ul (si la trezirea unei camere, din snapshot).
 #include "database.h"
 #include "../server/metrics.h"
 #include "../storage/fs_util.h"
@@ -16,10 +16,10 @@ std::string Database::handle_crdtdel(const std::string& room_name, Room& room, c
     if (std::string err = incoming_version(args[2], args[3], &v); !err.empty()) return err;
 
     const std::string& key = args[1];
-    const Record* r = lookup(room_name, room, key);
-    if (stale(room_name, key, r, v)) return "+OK (Ignored Stale Write)\r\n";
+    const Record* r = lookup(room, key);
+    if (stale(room, key, r, v)) return "+OK (Ignored Stale Write)\r\n";
     if (r) erase(room, room.keys.find(key));
-    set_tomb(room_name, key, v);
+    set_tomb(room, key, v);
     aof.append(room_name, args, 0, v.ts, v.node);
     return "+OK (Deleted)\r\n";
 }
@@ -41,39 +41,29 @@ std::string Database::incoming_version(const std::string& ts_arg, const std::str
     return "";
 }
 
-bool Database::stale(const std::string& room_name, const std::string& key, const Record* r, const Version& v) const {
+bool Database::stale(const Room& room, const std::string& key, const Record* r, const Version& v) const {
     if (r) return v <= Version{r->timestamp_ms, r->node_id};
-    if (const Version* t = find_tomb(room_name, key)) return v <= *t;
+    if (const auto t = room.tombstones.find(key); t != room.tombstones.end()) return v <= t->second;
     // nimic local: o scriere sub watermark e prea veche, tombstone-ul care ar fi
     // invins-o putea fi deja uitat (fara asta, cheile sterse ar reinvia)
     return v.ts <= watermark_;
 }
 
-const Version* Database::find_tomb(const std::string& room_name, const std::string& key) const {
-    const auto room_it = tombstones_.find(room_name);
-    if (room_it == tombstones_.end()) return nullptr;
-    const auto it = room_it->second.find(key);
-    return it == room_it->second.end() ? nullptr : &it->second;
+uint64_t Database::tomb_ts(const Room& room, const std::string& key) {
+    const auto it = room.tombstones.find(key);
+    return it == room.tombstones.end() ? 0 : it->second.ts;
 }
 
-uint64_t Database::tomb_ts(const std::string& room_name, const std::string& key) const {
-    const Version* t = find_tomb(room_name, key);
-    return t ? t->ts : 0;
-}
-
-void Database::set_tomb(const std::string& room_name, const std::string& key, const Version& v) {
+void Database::set_tomb(Room& room, const std::string& key, const Version& v) {
     // fara replicare nu are cine sa trimita scrieri vechi; sub watermark ar fi uitat oricum
     if (peer_count_ == 0 || v.ts <= watermark_) return;
-    const auto [it, inserted] = tombstones_[room_name].try_emplace(key, v);
+    const auto [it, inserted] = room.tombstones.try_emplace(key, v);
     if (inserted) global_metrics.tombstones.fetch_add(1, std::memory_order_relaxed);
     else it->second = std::max(it->second, v);
 }
 
-void Database::clear_tomb(const std::string& room_name, const std::string& key) {
-    const auto room_it = tombstones_.find(room_name);
-    if (room_it == tombstones_.end() || room_it->second.erase(key) == 0) return;
-    global_metrics.tombstones.fetch_sub(1, std::memory_order_relaxed);
-    if (room_it->second.empty()) tombstones_.erase(room_it);
+void Database::clear_tomb(Room& room, const std::string& key) {
+    global_metrics.tombstones.fetch_sub(room.tombstones.erase(key), std::memory_order_relaxed);
 }
 
 // watermark = minimul frontierelor tuturor peer-ilor; un tombstone sub el nu mai
@@ -90,17 +80,15 @@ void Database::collect_tombstones() {
     if (peer_count_ == 0 || heard < peer_count_ || low <= watermark_) return;
 
     watermark_ = low;
-    for (auto room_it = tombstones_.begin(); room_it != tombstones_.end();) {
-        auto& keys = room_it->second;
-        for (auto it = keys.begin(); it != keys.end();) {
-            if (it->second.ts > watermark_) {
-                ++it;
-                continue;
-            }
-            it = keys.erase(it);
-            global_metrics.tombstones.fetch_sub(1, std::memory_order_relaxed);
-        }
-        room_it = keys.empty() ? tombstones_.erase(room_it) : std::next(room_it);
+    if (global_metrics.tombstones.load(std::memory_order_relaxed) == 0) return;
+    std::shared_lock rooms_lock(rooms_mutex);
+    for (const auto& [name, room] : rooms) {
+        // o camera ocupata (snapshot in curs) ramane pentru avansul urmator: bucla de
+        // evenimente nu asteapta I/O, iar un tombstone sub watermark nu schimba niciun raspuns
+        const std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
+        if (!room_lock) continue;
+        const size_t collected = std::erase_if(room->tombstones, [&](const auto& t) { return t.second.ts <= low; });
+        global_metrics.tombstones.fetch_sub(collected, std::memory_order_relaxed);
     }
 }
 
@@ -148,12 +136,12 @@ std::string Database::handle_crdtmerge(const std::string& room_name, Room& room,
     if (std::string err = incoming_version(args[3], args[4], &v); !err.empty()) return err;
 
     const std::string& key = args[1];
-    Record* r = lookup(room_name, room, key);
+    Record* r = lookup(room, key);
     // Monotonic Join Semi-Lattice: actualizam doar daca starea e strict mai noua
-    if (stale(room_name, key, r, v)) return "+OK (Ignored Stale Write)\r\n";
+    if (stale(room, key, r, v)) return "+OK (Ignored Stale Write)\r\n";
     if (!r) {
         r = insert(room, key);
-        clear_tomb(room_name, key);
+        clear_tomb(room, key);
     }
 
     set_value(room, r, args[2]);

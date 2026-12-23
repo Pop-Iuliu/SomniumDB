@@ -29,12 +29,23 @@ Un crash intre rotatie, redenumirea bazei si stergeri nu pierde si nu invie nimi
 O coada rupta e acceptata doar in ultimul segment, un segment lipsa refuza pornirea,
 iar versiunile noi raman peste ceasul din header. Un peer la zi nu primeste nimic
 din nou dupa o rescriere.
+
+PER-7: cold storage-ul e al camerei, cu un fisier pe generatie. Compactarea scrie
+generatia urmatoare si o sterge pe cea veche, descriptorul e deschis doar cat camera e
+activa (redarea tine unul singur), iar in timpul rescrierii AOF nimic nu se compacteaza.
+
+PER-8: snapshot-ul e un checkpoint. O camera adormita ramane adormita la restart, cu
+cheile cold, termenele, versiunile si stergerile ei; orice octet schimbat din snapshot e
+detectat; un crash in timpul hibernarii sau al compactarii nu pierde si nu invie nimic.
 """
 
 import os
+import random
 import shutil
 import signal
+import struct
 import subprocess
+import threading
 import time
 
 from common import AOF_V4, aof_paths, Client, Server, report, resp_cmd, run_with_retry, wait_until
@@ -113,8 +124,15 @@ def sec_unreadable_snapshot(check):
         check("PER-2: camera tot refuzata dupa rescrieri", c.cmd("ROOM", "x")[0] == "err")
         kill_restart(srv)
         c = Client(srv)
+        check("PER-8: si dupa restart e refuzata doar camera ilizibila",
+              c.cmd("ROOM", "x") == ("err", "ERR room snapshot unreadable") and c.cmd("GET", "d") == ("bulk", b"1"))
+        with open(snap, "rb") as f:
+            check("PER-8: ...iar fisierul ramane neatins", f.read() == b"GARBAGE-GARBAGE-9")
+        os.unlink(snap)
+        kill_restart(srv)
+        c = Client(srv)
         r = c.cmd("ROOM", "x")
-        check("PER-2: dupa restart camera se reface din AOF",
+        check("PER-2: fara fisierul stricat, camera se reface din AOF",
               r == ("ok", "OK") and c.cmd("GET", "k") == ("bulk", b"v"), r)
     finally:
         srv.cleanup()
@@ -160,7 +178,7 @@ def sec_cold_read_error(check):
         srv.start()
         c = Client(srv)
         c.cmd("MSET", "a", "1", "b", "2", "c", "3")
-        os.truncate(os.path.join(srv.workdir, "cold.bin"), 0)
+        os.truncate(os.path.join(srv.workdir, "room_default.1.cold"), 0)
         err = ("err", "ERR cold storage read error")
         replies = {"GET": c.cmd("GET", "a"), "SET": c.cmd("SET", "b", "x"), "DEL": c.cmd("DEL", "c")}
         for name, r in replies.items():
@@ -492,6 +510,383 @@ def sec_peer_after_rewrite(check):
         b.cleanup()
 
 
+def cold_files(srv):
+    return sorted(f for f in os.listdir(srv.workdir) if f.endswith(".cold") or f == "cold.bin")
+
+
+def open_cold_files(srv):
+    fds = f"/proc/{srv.proc.pid}/fd"
+    return sorted(os.path.basename(p) for p in (os.readlink(os.path.join(fds, fd)) for fd in os.listdir(fds)
+                                                if os.path.lexists(os.path.join(fds, fd))) if p.endswith(".cold"))
+
+
+def sec_cold_per_room(check):
+    # 0 chei pe camera: dupa fiecare comanda toate cheile ajung in cold storage
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
+    try:
+        for name in ("cold.bin", "room_gone.7.cold"):  # ramase de la o rulare sau versiune veche
+            with open(os.path.join(srv.workdir, name), "wb") as f:
+                f.write(b"x")
+        srv.start()
+        c = Client(srv)
+        check("PER-7: fisierele cold vechi dispar la pornire", cold_files(srv) == [], cold_files(srv))
+        for room in ("a", "b"):
+            c.cmd("ROOM", room)
+            c.cmd("SET", "k", "old")
+            c.cmd("SET", "k", room)
+        check("PER-7: un fisier pe camera", cold_files(srv) == ["room_a.1.cold", "room_b.1.cold"], cold_files(srv))
+        check("PER-7: ROOM.HIBERNATE a", c.cmd("ROOM.HIBERNATE", "a") == ("ok", "OK"))
+        check("PER-7: camera adormita nu tine descriptorul", open_cold_files(srv) == ["room_b.1.cold"], open_cold_files(srv))
+        r = c.cmd("COMPACT")
+        check("PER-7: COMPACT recupereaza din camera activa", r[0] == "int" and r[1] > 0, r)
+        check("PER-7: doar generatia noua ramane", cold_files(srv) == ["room_a.1.cold", "room_b.2.cold"], cold_files(srv))
+        check("PER-7: compactarea nu deschide fisierul camerei adormite",
+              open_cold_files(srv) == ["room_b.2.cold"], open_cold_files(srv))
+        rewrite(c)
+        for when in ("dupa COMPACT", "dupa rescriere si SIGKILL"):
+            for room in ("a", "b"):
+                c.cmd("ROOM", room)
+                check(f"PER-7: camera {room} {when}", c.cmd("GET", "k") == ("bulk", room.encode()))
+            kill_restart(srv)
+            c = Client(srv)
+    finally:
+        srv.cleanup()
+
+
+def sec_cold_many_rooms(check):
+    rooms = 40
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
+    try:
+        with open(os.path.join(srv.workdir, "appendonly.aof"), "wb") as f:
+            f.write(AOF_V3 + b"".join(resp_cmd(f"r{i % rooms}", "SET", f"k{i}", str(i), "SOMNIUM-META", "0", "1", "1")
+                                      for i in range(3 * rooms)))
+        srv.start()
+        c = Client(srv)
+        check("PER-7: redarea evicteaza in fisierul fiecarei camere", len(cold_files(srv)) == rooms, len(cold_files(srv)))
+        check("PER-7: redarea tine un singur fisier cold deschis", len(open_cold_files(srv)) <= 1, open_cold_files(srv))
+        wrong = []
+        for i in range(rooms):
+            c.cmd("ROOM", f"r{i}")
+            keys = [i, i + rooms, i + 2 * rooms]
+            if c.cmd("MGET", *[f"k{k}" for k in keys])[1] != [("bulk", str(k).encode()) for k in keys]:
+                wrong.append(i)
+        check("PER-7: fiecare camera isi citeste cheile", not wrong, wrong)
+    finally:
+        srv.cleanup()
+
+
+def sec_no_compact_during_rewrite(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "z")
+        c.cmd("MSET", *[x for i in range(10) for x in (f"e{i}", str(i))])
+        c.cmd("ROOM.HIBERNATE", "z")  # copilul ii deschide fisierul cold dupa nume
+        c.cmd("ROOM", "default")
+        cmds = [resp_cmd("MSET", *[x for i in range(b, b + 1000) for x in (f"k{i}", "v" * 100)])
+                for b in range(0, 200000, 1000)]
+        c.s.sendall(b"".join(cmds))
+        check("PER-7: set mare incarcat", all(c.read_reply() == ("ok", "OK") for _ in cmds))
+        c.cmd("REWRITEAOF")
+        r = c.cmd("COMPACT")
+        check("PER-7: rescrierea era in curs", rewriting(c))
+        check("PER-7: COMPACT refuzat in timpul rescrierii", r[0] == "err", r)
+        wait_rewrite(c)
+        check("PER-7: rescrierea a reusit", any(".base." in n for n in names(srv)), names(srv))
+        check("PER-7: COMPACT merge dupa rescriere", c.cmd("COMPACT")[0] == "int")
+        kill_restart(srv)
+        c = Client(srv)
+        c.cmd("ROOM", "z")
+        got = c.cmd("MGET", *[f"e{i}" for i in range(10)])[1]
+        check("PER-7: cheile reci ale camerei adormite supravietuiesc",
+              got == [("bulk", str(i).encode()) for i in range(10)], got)
+    finally:
+        srv.cleanup()
+
+
+def room_states(c):
+    states = {}
+    for _, name in c.cmd("ROOMS")[1]:
+        states[name.decode()] = c.cmd("ROOM.INFO", name)[1][1][1]
+    return states
+
+
+def sec_sleeping_rooms_stay_asleep(check):
+    # 2 chei pe camera in RAM, restul in cold storage; ENV are un peer, deci si tombstone-uri
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
+    rooms = [f"s{i}" for i in range(50)]
+    old = str(int(time.time() * 1000) - 60000)
+    try:
+        srv.start()
+        c = Client(srv)
+        for room in rooms:
+            c.cmd("ROOM", room)
+            c.cmd("MSET", *[x for i in range(6) for x in (f"k{i}", f"{room}-{i}")])
+            c.cmd("SET", "ttl", "v", "PX", "600000")
+            c.cmd("CRDTMERGE", "ver", "new", str(int(time.time() * 1000)), "9")
+            c.cmd("SET", "gone", "v")
+            c.cmd("DEL", "gone")
+            c.cmd("ROOM.HIBERNATE", room)
+        c.cmd("ROOM", "default")
+        c.cmd("SET", "d", "1")
+
+        def verify(when):
+            kill_restart(srv)
+            c = Client(srv)
+            states = room_states(c)
+            check(f"PER-8: {when}: nicio camera adormita nu se incarca",
+                  [r for r in rooms if states.get(r) != b"sleeping"] == [], states)
+            check(f"PER-8: {when}: default e redata", c.cmd("GET", "d") == ("bulk", b"1"))
+            wrong = []
+            for room in rooms:
+                c.cmd("ROOM", room)
+                ok = c.cmd("MGET", *[f"k{i}" for i in range(6)])[1] == [("bulk", f"{room}-{i}".encode()) for i in range(6)]
+                ok &= 0 < c.cmd("PTTL", "ttl")[1] <= 600000
+                ok &= "Ignored" in c.cmd("CRDTMERGE", "ver", "stale", old, "9")[1]
+                ok &= "Ignored" in c.cmd("CRDTMERGE", "gone", "stale", old, "9")[1] and c.cmd("GET", "gone")[0] == "nil"
+                if not ok:
+                    wrong.append(room)
+                c.cmd("ROOM.HIBERNATE", room)
+            check(f"PER-8: {when}: chei cold, termene, versiuni si stergeri intacte", not wrong, wrong)
+            return c
+
+        verify("dupa SIGKILL")
+        c = verify("dupa trezire, hibernare si SIGKILL")
+        rewrite(c)
+        check("PER-8: rescrierea a reusit", any(".base." in n for n in names(srv)), names(srv))
+        verify("dupa rescrierea AOF si SIGKILL")
+    finally:
+        srv.cleanup()
+
+
+def sec_tail_after_snapshot(check):
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        c.cmd("MSET", *[x for i in range(6) for x in (f"k{i}", "old")])
+        c.cmd("ROOM.HIBERNATE", "x")
+        c.cmd("ROOM", "x")
+        c.cmd("SET", "k0", "new")
+        c.cmd("DEL", "k1")
+        c.cmd("SET", "k9", "new")
+        want = [("bulk", b"new"), ("nil", None)] + [("bulk", b"old")] * 4 + [("bulk", b"new")]
+        for when in ("prima oara", "a doua oara"):  # a doua: snapshot-ul e tot cel vechi
+            kill_restart(srv)
+            c = Client(srv)
+            c.cmd("ROOM", "x")
+            got = c.cmd("MGET", *[f"k{i}" for i in range(6)], "k9")[1]
+            check(f"PER-8: coada jurnalului se aplica peste snapshot, {when}", got == want, got)
+        # dupa rescriere snapshot-ul vechi al camerei active nu mai are voie sa conteze
+        rewrite(c)
+        kill_restart(srv)
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        got = c.cmd("MGET", *[f"k{i}" for i in range(6)], "k9")[1]
+        check("PER-8: camera activa la rescriere vine din baza", got == want, got)
+    finally:
+        srv.cleanup()
+
+
+def sec_flipped_byte(check):
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "1"}, keep_dir_on_retry=True)
+    snap = os.path.join(srv.workdir, "room_x.bin")
+
+    def write(data):
+        with open(snap, "wb") as f:
+            f.write(data)
+
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        c.cmd("MSET", "a", "1", "b", "2")
+        c.cmd("SET", "t", "3")
+        c.cmd("DEL", "t")
+        c.cmd("ROOM.HIBERNATE", "x")
+        with open(snap, "rb") as f:
+            good = f.read()
+        c.cmd("ROOM", "default")
+        missed = []
+        for i in range(len(good)):
+            write(good[:i] + bytes([good[i] ^ 0x01]) + good[i + 1:])
+            if c.cmd("ROOM.WAKE", "x") != ("err", "ERR room snapshot unreadable"):
+                missed.append(i)
+                c.cmd("ROOM.HIBERNATE", "x")
+        check(f"PER-8: fiecare din cei {len(good)} octeti schimbati e detectat", not missed, missed)
+        os.unlink(snap)
+        check("PER-8: un snapshot disparut nu trezeste o camera goala",
+              c.cmd("ROOM.WAKE", "x") == ("err", "ERR room snapshot unreadable"))
+
+        # la pornire: segment, offset, watermark, generatia cold, o valoare
+        for i in (8, 16, 24, 32, len(good) - 12):
+            write(good[:i] + bytes([good[i] ^ 0x01]) + good[i + 1:])
+            kill_restart(srv)
+            c = Client(srv)
+            check(f"PER-8: octetul {i} stricat la pornire: doar camera e refuzata",
+                  c.cmd("ROOM", "x")[0] == "err" and c.cmd("SET", "d", "1") == ("ok", "OK"))
+            r = c.cmd("CRDTMERGE", f"fresh{i}", "v", str(int(time.time() * 1000)), "9")
+            check(f"PER-8: octetul {i} stricat nu ajunge in watermark", "Converged" in r[1], r)
+        write(good)
+        kill_restart(srv)
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        got = c.cmd("MGET", "a", "b", "t")
+        check("PER-8: cu snapshot-ul refacut, camera e intreaga, si cheile cold",
+              got == ("array", [("bulk", b"1"), ("bulk", b"2"), ("nil", None)]), got)
+    finally:
+        srv.cleanup()
+
+
+def sec_cold_generations(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
+    saved = os.path.join(srv.workdir, "saved")
+
+    def verify(what, want, files):
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        got = [v for _, v in c.cmd("MGET", "k0", "k1", "k2")[1]]
+        check(f"PER-8: {what}: valorile", got == want, got)
+        check(f"PER-8: {what}: fisierele cold", cold_files(srv) == files, cold_files(srv))
+        return c
+
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        c.cmd("MSET", "k0", "a", "k1", "a", "k2", "a")
+        c.cmd("ROOM.HIBERNATE", "x")
+        c.cmd("ROOM", "x")
+        c.cmd("SET", "k0", "b")
+        c.cmd("COMPACT")
+        check("PER-8: compactarea pastreaza generatia numita de snapshot",
+              cold_files(srv) == ["room_x.1.cold", "room_x.2.cold"], cold_files(srv))
+        kill_restart(srv)
+        c = verify("crash dupa compactare", [b"b", b"a", b"a"], ["room_x.1.cold"])
+        c.cmd("COMPACT")
+        os.mkdir(saved)
+        shutil.copy(os.path.join(srv.workdir, "room_x.1.cold"), saved)
+        c.cmd("ROOM.HIBERNATE", "x")
+        check("PER-8: snapshot-ul nou sterge generatia veche", cold_files(srv) == ["room_x.2.cold"], cold_files(srv))
+        # crash intre redenumirea snapshot-ului si stergerea generatiei vechi
+        srv.proc.kill()
+        srv.proc.communicate()
+        shutil.copy(os.path.join(saved, "room_x.1.cold"), srv.workdir)
+        srv.wait_port_free()
+        srv.start()
+        verify("crash inaintea stergerii", [b"b", b"a", b"a"], ["room_x.2.cold"])
+    finally:
+        srv.cleanup()
+
+
+def sec_random_kills(check):
+    # scrieri, hibernari si compactari la intamplare, cu SIGKILL la un moment oarecare:
+    # tot ce a fost confirmat trebuie sa existe, iar comanda din zbor poate lipsi sau nu
+    rng = random.Random(8)
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "3"}, keep_dir_on_retry=True)
+    keys = [f"k{i}" for i in range(12)]
+    model = {(r, k): None for r in ("a", "b") for k in keys}
+    try:
+        srv.start()
+        wrong, n = [], 0
+        for _ in range(25):
+            c = Client(srv)
+            killer = threading.Timer(rng.uniform(0.02, 0.25), srv.proc.kill)
+            killer.start()
+            pending = None
+            try:
+                while True:
+                    room, key = rng.choice("ab"), rng.choice(keys)
+                    pending = None
+                    if c.cmd("ROOM", room)[0] != "ok":
+                        raise AssertionError("camera refuzata")
+                    for _ in range(rng.randint(1, 20)):
+                        key, n = rng.choice(keys), n + 1
+                        value = None if rng.random() < 0.3 else str(n).encode() * 50
+                        pending = (room, key, value)
+                        c.cmd("DEL", key) if value is None else c.cmd("SET", key, value)
+                        model[room, key] = value
+                    pending = None
+                    c.cmd(*rng.choice([("ROOM.HIBERNATE", room), ("COMPACT",), ("REWRITEAOF",)]))
+            except (ConnectionError, OSError):
+                pass
+            killer.join()
+            srv.proc.communicate()
+            srv.wait_port_free()
+            srv.start()
+            c = Client(srv)
+            for room in "ab":
+                c.cmd("ROOM", room)
+                for key in keys:
+                    got = c.cmd("GET", key)[1]
+                    if pending and pending[:2] == (room, key) and got == pending[2]:
+                        model[room, key] = got
+                    elif got != model[room, key]:
+                        wrong.append((room, key, got, model[room, key]))
+        check(f"PER-8: 25 de SIGKILL-uri la intamplare, {n} scrieri: nimic pierdut, nimic inviat", not wrong, wrong[:3])
+    finally:
+        srv.cleanup()
+
+
+def sec_log_missing(check):
+    # fara jurnal, segmentele noi nu au voie sa primeasca numere pe care un snapshot le acopera
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        kill_restart(srv)
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        c.cmd("SET", "old", "1")
+        c.cmd("ROOM.HIBERNATE", "x")
+        srv.stop()
+        srv.wait_port_free()
+        os.mkdir(os.path.join(srv.workdir, "moved"))
+        first = next(n for n in names(srv) if n.startswith("appendonly.1."))
+        for n in [n for n in names(srv) if n.startswith("appendonly.")]:
+            shutil.move(os.path.join(srv.workdir, n), os.path.join(srv.workdir, "moved", n))
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "x")
+        c.cmd("SET", "new", "1")
+        for when in ("dupa SIGKILL", "dupa inca unul"):
+            kill_restart(srv)
+            c = Client(srv)
+            c.cmd("ROOM", "x")
+            got = c.cmd("MGET", "old", "new")
+            check(f"PER-8: jurnal disparut, {when}: nimic pierdut", got == ("array", [("bulk", b"1")] * 2), got)
+        srv.stop()
+        srv.wait_port_free()
+        for n in [n for n in names(srv) if n.startswith("appendonly.")]:
+            os.unlink(os.path.join(srv.workdir, n))
+        shutil.copy(os.path.join(srv.workdir, "moved", first), srv.workdir)
+        check("PER-8: un jurnal mai vechi decat snapshot-urile opreste pornirea", refused(srv))
+    finally:
+        srv.cleanup()
+
+
+def sec_v2_snapshot(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        rec = struct.pack("<Q", 1) + b"k" + struct.pack("<Q", 2) + b"v2" + struct.pack("<qQI", 0, 7, 1)
+        with open(os.path.join(srv.workdir, "room_x.bin"), "wb") as f:
+            f.write(b"RSNP" + struct.pack("<IQ", 2, 1) + rec)
+        with open(os.path.join(srv.workdir, "appendonly.aof"), "wb") as f:  # mai nou decat snapshot-ul
+            f.write(AOF_V3 + resp_cmd("x", "SET", "tail", "1", "SOMNIUM-META", "0", "9", "1"))
+        for when in ("citit", "rescris ca v3"):
+            srv.start()
+            c = Client(srv)
+            c.cmd("ROOM", "x")
+            got = c.cmd("MGET", "k", "tail")
+            check(f"PER-8: snapshot v2 {when}, cu coada jurnalului", got == ("array", [("bulk", b"v2"), ("bulk", b"1")]), got)
+            c.cmd("ROOM.HIBERNATE", "x")
+            srv.stop()
+            srv.wait_port_free()
+    finally:
+        srv.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -508,4 +903,14 @@ if __name__ == "__main__":
     run_with_retry(sec_segment_rules, fails)
     run_with_retry(sec_header_clock, fails)
     run_with_retry(sec_peer_after_rewrite, fails)
+    run_with_retry(sec_cold_per_room, fails)
+    run_with_retry(sec_cold_many_rooms, fails)
+    run_with_retry(sec_no_compact_during_rewrite, fails)
+    run_with_retry(sec_sleeping_rooms_stay_asleep, fails)
+    run_with_retry(sec_tail_after_snapshot, fails)
+    run_with_retry(sec_flipped_byte, fails)
+    run_with_retry(sec_cold_generations, fails)
+    run_with_retry(sec_random_kills, fails)
+    run_with_retry(sec_log_missing, fails)
+    run_with_retry(sec_v2_snapshot, fails)
     report(fails, "persist")

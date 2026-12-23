@@ -8,7 +8,7 @@ restart) e determinist.
 import os
 import urllib.request
 
-from common import Client, Server, report, run_with_retry
+from common import cold_size, Client, Server, report, run_with_retry
 
 ALL_COLD = {"SOMNIUM_MAX_KEYS": "0"}
 
@@ -64,7 +64,7 @@ def sec_lifecycle(check):
         check("metrica de octeti recuperati", after["db_cold_reclaimed_bytes"] == r[1], after)
         check("fisierul s-a micsorat exact",
               after["db_cold_file_bytes"] == before["db_cold_file_bytes"] - r[1] ==
-              os.path.getsize(os.path.join(srv.workdir, "cold.bin")), (before, after))
+              cold_size(srv.workdir), (before, after))
         check("ultima versiune dupa compactare", c.cmd("GET", "hot") == ("bulk", b"v999"))
         r = c.cmd("CRDTMERGE", "ck", "stale", "5", "1")
         check("metadata CRDT dupa compactare", "Ignored" in r[1], r)
@@ -94,8 +94,8 @@ def sec_failed_compaction(check):
         c.cmd("SET", "a", "1")
         c.cmd("SET", "a", "2")  # o versiune obsoleta
         c.cmd("SET", "b", "3")
-        tmp = os.path.join(srv.workdir, "cold.bin.tmp")
-        os.mkdir(tmp)  # injectie: fisierul temporar nu poate fi creat
+        tmp = os.path.join(srv.workdir, "room_default.2.cold")
+        os.mkdir(tmp)  # injectie: generatia urmatoare nu poate fi creata
         check("compactare esuata -> -ERR", c.cmd("COMPACT")[0] == "err")
         check("fisierul vechi ramane folosibil",
               c.cmd("GET", "a") == ("bulk", b"2") and c.cmd("GET", "b") == ("bulk", b"3"))
@@ -112,7 +112,7 @@ def sec_failed_compaction(check):
 def sec_failed_eviction(check):
     srv = Server(env_extra={**ALL_COLD, "SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
     try:
-        os.mkdir(os.path.join(srv.workdir, "cold.bin"))  # injectie: cold storage indisponibil
+        os.mkdir(os.path.join(srv.workdir, "room_default.1.cold"))  # injectie: cold storage indisponibil
         srv.start()
         c = Client(srv)
         check("SET fara cold storage", c.cmd("SET", "k", "v") == ("ok", "OK"))

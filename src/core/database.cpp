@@ -28,12 +28,16 @@ Database::Database(const Config& cfg)
       eviction(cfg) {
     start_time = std::chrono::steady_clock::now();
 
-    // 1) redare istoric (snapshot-urile se incarca sub prima mutatie a fiecarei camere,
-    //    apoi mutatiile AOF se aplica peste ele: un snapshot vechi nu poate
-    //    suprascrie starea mai noua redata din AOF)
-    clock_.observe(aof.recover([this](const AofRecord& rec) {
-        this->replay_record(rec);
-    }));
+    // 1) camerele cu snapshot sunt inregistrate adormite; redarea sare ce acopera
+    //    snapshot-ul, iar prima inregistrare de dupa el incarca totusi camera
+    uint64_t covered_segment = 0;
+    for (const auto& [name, covered] : SnapshotManager::list()) {
+        find_room(name, true)->logged = covered;
+        covered_segment = std::max(covered_segment, covered.segment);
+    }
+    clock_.observe(aof.recover([this](const AofRecord& rec, const LogPosition end) {
+        this->replay_record(rec, end);
+    }, covered_segment));
 
     // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte se rescriu ca baza.
     //    Esecul opreste pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata
@@ -128,24 +132,22 @@ const std::unordered_map<std::string, Database::Command> Database::kCommands = [
         {"ROOM.", {S::Connection, false, [](Database& db, const Call& c) { return db.handle_room_admin(c.command, c.args); }}},
         {"REPLFRONTIER", {S::Connection, false, [](Database& db, const Call& c) { return db.handle_replfrontier(c.args); }}},
         {"REWRITEAOF", {S::Connection, false, [](Database& db, const Call&) { return db.start_background_rewrite(); }}},
-        {"COMPACT", {S::Connection, false, [](Database& db, const Call&) -> std::string {
-             const long long reclaimed = db.eviction.compact(db.get_current_time_ms());
-             return reclaimed < 0 ? "-ERR compaction failed, previous cold file kept\r\n" : ":" + std::to_string(reclaimed) + "\r\n"; }}},
+        {"COMPACT", {S::Connection, false, [](Database& db, const Call&) { return db.handle_compact(); }}},
 
         // chei, in camera clientului
-        {"GET", {S::Room, false, [](Database& db, const Call& c) { return db.handle_get(c.room_name, *c.room, c.args); }}},
+        {"GET", {S::Room, false, [](Database& db, const Call& c) { return db.handle_get(*c.room, c.args); }}},
         {"SET", {S::Write, false, [](Database& db, const Call& c) { return db.handle_set(c.room_name, *c.room, c.args); }}},
         {"DEL", {S::Write, false, [](Database& db, const Call& c) { return db.handle_del(c.room_name, *c.room, c.args); }}},
         {"CRDTMERGE", {S::Write, false, [](Database& db, const Call& c) { return db.handle_crdtmerge(c.room_name, *c.room, c.args); }}},
         {"CRDTDEL", {S::Write, false, [](Database& db, const Call& c) { return db.handle_crdtdel(c.room_name, *c.room, c.args); }}},
-        {"MGET", {S::Room, false, [](Database& db, const Call& c) { return db.handle_mget(c.room_name, *c.room, c.args); }}},
+        {"MGET", {S::Room, false, [](Database& db, const Call& c) { return db.handle_mget(*c.room, c.args); }}},
         {"MSET", {S::Write, false, [](Database& db, const Call& c) { return db.handle_mset(c.room_name, *c.room, c.args); }}},
-        {"EXISTS", {S::Room, false, [](Database& db, const Call& c) { return db.handle_exists(c.room_name, *c.room, c.args); }}},
+        {"EXISTS", {S::Room, false, [](Database& db, const Call& c) { return db.handle_exists(*c.room, c.args); }}},
         {"EXPIRE", {S::Write, false, [](Database& db, const Call& c) { return db.handle_expire(c.room_name, *c.room, c.args, 1000); }}},
         {"PEXPIRE", {S::Write, false, [](Database& db, const Call& c) { return db.handle_expire(c.room_name, *c.room, c.args, 1); }}},
         {"PERSIST", {S::Write, false, [](Database& db, const Call& c) { return db.handle_expire(c.room_name, *c.room, c.args, 0); }}},
-        {"TTL", {S::Room, false, [](Database& db, const Call& c) { return db.handle_ttl(c.room_name, *c.room, c.args, false); }}},
-        {"PTTL", {S::Room, false, [](Database& db, const Call& c) { return db.handle_ttl(c.room_name, *c.room, c.args, true); }}},
+        {"TTL", {S::Room, false, [](Database& db, const Call& c) { return db.handle_ttl(*c.room, c.args, false); }}},
+        {"PTTL", {S::Room, false, [](Database& db, const Call& c) { return db.handle_ttl(*c.room, c.args, true); }}},
         {"SAVE", {S::Room, false, [](Database& db, const Call&) -> std::string { // nu confirmam o persistenta suspectata
              return db.aof.healthy() ? "+OK AOF is active and up to date\r\n" : "-ERR AOF write error, persistenta suspecta\r\n"; }}},
     };
@@ -167,7 +169,7 @@ std::string Database::handle_ping(const int client_fd, const std::vector<std::st
     return args.size() == 2 ? bulk_string(args[1]) : "+PONG\r\n";
 }
 
-Record* Database::lookup(const std::string& room_name, Room& room, const std::string& key) {
+Record* Database::lookup(Room& room, const std::string& key) {
     const long long now = get_current_time_ms();
     if (const auto it = room.keys.find(key); it != room.keys.end()) {
         if (!it->second->expired(now)) {
@@ -179,7 +181,7 @@ Record* Database::lookup(const std::string& room_name, Room& room, const std::st
     }
 
     global_metrics.cache_misses.fetch_add(1, std::memory_order_relaxed);
-    Record* r = reload(room_name, room, key);
+    Record* r = reload(room, key);
     if (r && r->expired(now)) {
         erase(room, room.keys.find(key));
         return nullptr;
@@ -187,8 +189,8 @@ Record* Database::lookup(const std::string& room_name, Room& room, const std::st
     return r;
 }
 
-Record* Database::reload(const std::string& room_name, Room& room, const std::string& key) {
-    std::optional<Record> cold = eviction.take(room_name, key);
+Record* Database::reload(Room& room, const std::string& key) {
+    std::optional<Record> cold = eviction.take(room, key);
     if (!cold) return nullptr;
 
     Record* r = record_pool.construct(std::move(*cold));

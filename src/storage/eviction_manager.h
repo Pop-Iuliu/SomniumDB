@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include "../core/record.h"
 #include "../config.h"
 #include "../core/pool_allocator.h"
@@ -12,18 +13,18 @@
 #include "../utils/count_min_sketch.h"
 
 // Cold storage: inregistrarile evict-uite (valoare, expirare absoluta,
-// versiune CRDT) stau in fisierul append-only cold.bin, iar un index in RAM
-// (camera, cheie) -> ultima inregistrare e sursa de adevar. O cheie e fie in
-// RAM, fie in index, niciodata in ambele: reincarcarea o scoate din index,
-// deci un DEL sau o expirare in RAM nu pot invia o valoare veche de pe disc.
+// versiune CRDT) stau in fisierul append-only al camerei, room_<nume>.<generatie>.cold,
+// iar indexul ei din RAM (Room::cold) cheie -> ultima inregistrare e sursa de adevar.
+// O cheie e fie in RAM, fie in index, niciodata in ambele: reincarcarea o scoate din
+// index, deci un DEL sau o expirare in RAM nu pot invia o valoare veche de pe disc.
 //
-// Fisierul traieste cat procesul: la pornire il trunchiem, iar redarea AOF-ului
-// il reconstruieste evictand peste buget, ca o comanda live. De aceea nu sunt
-// necesari markeri de stergere pe disc. Folosit doar de thread-ul de comenzi.
+// Snapshot-ul camerei tine indexul (PER-8), deci fisierul pe care il numeste ramane neschimbat
+// pana la octetul acoperit: evictarile de dupa el se adauga la capat, iar compactarea scrie
+// alta generatie. Fisierul unei camere fara snapshot se sterge la pornire, iar redarea il
+// reconstruieste. Tot ce primeste o camera presupune room_mutex prins.
 class EvictionManager {
 public:
     explicit EvictionManager(const Config& cfg);
-    ~EvictionManager();
 
     void record_access(const std::string& key) { cms.record_access(key); }
 
@@ -44,39 +45,39 @@ public:
     // nullopt = absenta, distinct de o valoare goala. O citire esuata arunca
     // ReadError si lasa cheia in index: un raspuns "absenta" ar lasa o comanda
     // sa o suprascrie sau sa raporteze 0 sters, iar valoarea veche ar reveni mai tarziu
-    std::optional<Record> take(const std::string& room_name, const std::string& key);
+    std::optional<Record> take(Room& room, const std::string& key);
 
-    // rescrie doar inregistrarile vii si neexpirate; fisierul si indexul nou se
-    // publica impreuna, doar daca toate scrierile au reusit. Intoarce octetii
+    // rescrie doar inregistrarile vii si neexpirate, in generatia urmatoare; fisierul si
+    // indexul nou se publica impreuna, doar daca toate scrierile au reusit. Intoarce octetii
     // recuperati sau -1 la esec (fisierul si indexul vechi raman in uz).
-    long long compact(long long now_ms);
+    static long long compact(Room& room, long long now_ms);
 
-    // STAB-2: compactare automata cand octetii obsoleti trec de jumatate din fisier si
-    // de kAutoCompactMin (fisierul ramane sub 2 x datele vii + minimul); dupa o
+    // STAB-2: compactare automata cand octetii obsoleti trec de jumatate din fisierul camerei
+    // si de kAutoCompactMin (fisierul ramane sub 2 x datele vii + minimul); dupa o
     // compactare esuata, urmatoarea asteapta ca fisierul sa mai creasca cu minimul
-    bool compact_due() const {
-        return obsolete_bytes >= kAutoCompactMin && 2 * obsolete_bytes > file_bytes && file_bytes >= retry_at;
+    static bool compact_due(const ColdFile& c) {
+        return c.obsolete_bytes >= kAutoCompactMin && 2 * c.obsolete_bytes > c.file_bytes && c.file_bytes >= c.retry_at;
     }
 
-    // fiecare cheie din cold storage, cu inregistrarea ei (rescrierea AOF);
-    // false = o citire a esuat
-    bool for_each(const std::function<void(const std::string& room, const std::string& key, const Record&)>& fn) const;
+    // inchide descriptorul; urmatoarea folosire il redeschide
+    static void close(Room& room);
+
+    // PER-8, in jurul snapshot-ului. sync: valorile cold pe disc inainte ca indexul sa le
+    // numeasca. saved: snapshot-ul de pe disc numeste acum `generation` (0 = nu mai exista),
+    // deci cea numita inainte se poate sterge. loaded: la fel, dupa o incarcare la care au
+    // ramas alte generatii pe disc (crash in timpul unei compactari sau hibernari)
+    static bool sync(Room& room);
+    static void saved(Room& room, uint64_t generation);
+    void loaded(const Room& room);
+
+    // fiecare cheie din cold storage-ul camerei, cu inregistrarea ei (rescrierea AOF);
+    // false = o citire a esuat. Nu schimba camera: merge si pe una adormita, si in copilul fork-ului
+    static bool for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn);
 
 private:
-    struct ColdRef {
-        uint64_t off;
-        uint64_t len;
-    };
-
     CountMinSketch cms;
-    std::unordered_map<std::string, std::unordered_map<std::string, ColdRef>> index;
-    int fd = -1;
-    uint64_t file_bytes = 0;
-    uint64_t obsolete_bytes = 0;
-    uint64_t retry_at = 0; // marimea de la care se reincearca o compactare esuata
+    std::unordered_map<std::string, std::vector<uint64_t>> leftovers; // camera -> generatiile gasite la pornire
     static constexpr uint64_t kAutoCompactMin = 64ull << 20; // ca SOMNIUM_AOF_REWRITE_MIN_BYTES
     uint64_t max_keys_per_room; // SOMNIUM_MAX_KEYS
     uint64_t max_bytes;         // SOMNIUM_MAXMEMORY; 0 = fara limita
-
-    void publish_metrics() const;
 };

@@ -23,6 +23,7 @@ std::shared_ptr<Room> Database::find_room(const std::string& name, const bool cr
 const char* Database::activate(Room& room, const bool recovery) {
     room.last_access_time = get_current_time_ms();
     if (room.state == RoomState::Active) return nullptr;
+    if (room.unreadable) return SNAPSHOT_UNREADABLE;
 
     // rezervam locul inainte de I/O: bugetul nu poate fi depasit nici de
     // activari concurente, fara sa parcurgem registrul sub lock
@@ -32,16 +33,15 @@ const char* Database::activate(Room& room, const bool recovery) {
     } while (!active_rooms.compare_exchange_weak(active, active + 1));
 
     room.state = RoomState::Loading;
-    // D4: un snapshot ilizibil refuza doar camera lui si ramane neatins. La recovery
-    // AOF-ul tine tot istoricul camerei, deci ea se reface din el.
-    if (SnapshotManager::wakeup_room(room, record_pool) == SnapshotManager::Wake::Unreadable) {
-        printf("Snapshot ilizibil pentru camera '%s'; %s\n", room.name.c_str(),
-               recovery ? "camera se reface din AOF" : "comenzile ei sunt refuzate");
-        if (!recovery) {
-            room.state = RoomState::Sleeping;
-            active_rooms.fetch_sub(1);
-            return SNAPSHOT_UNREADABLE;
-        }
+    // D4: un snapshot ilizibil refuza doar camera lui si ramane neatins. La recovery i se sar
+    // si inregistrarile din jurnal, deci ramane refuzata chiar daca fisierul se repara intre timp
+    uint64_t saved_watermark = 0;
+    if (SnapshotManager::wakeup_room(room, record_pool, &saved_watermark) == SnapshotManager::Wake::Unreadable) {
+        printf("Snapshot ilizibil pentru camera '%s'; comenzile ei sunt refuzate\n", room.name.c_str());
+        room.unreadable = recovery;
+        room.state = RoomState::Sleeping;
+        active_rooms.fetch_sub(1);
+        return SNAPSHOT_UNREADABLE;
     }
     const size_t cost = room.keys_cost();
     if (!recovery && !eviction.fits(cost)) {
@@ -49,12 +49,24 @@ const char* Database::activate(Room& room, const bool recovery) {
         // snapshot-ul a ramas neatins, deci nu se schimba nimic
         for (const auto& [key, r] : room.keys) record_pool.destroy(r);
         room.keys.clear();
+        room.cold = {};
+        room.tombstones = {};
         room.state = RoomState::Sleeping;
         active_rooms.fetch_sub(1);
         return ROOMS_FULL;
     }
     global_metrics.keys_in_ram.fetch_add(room.keys.size(), std::memory_order_relaxed);
     room.charge(static_cast<long long>(cost));
+    // tombstone-urile de sub watermark-ul salvat au fost uitate inainte de snapshot, deci
+    // watermark-ul trebuie sa respinga in continuare scrierile pe care le-ar fi invins
+    watermark_ = std::max(watermark_.load(), saved_watermark);
+    std::erase_if(room.tombstones, [&](const auto& t) { return peer_count_ == 0 || t.second.ts <= watermark_; });
+    global_metrics.tombstones.fetch_add(room.tombstones.size(), std::memory_order_relaxed);
+    global_metrics.cold_file_bytes.fetch_add(room.cold.file_bytes, std::memory_order_relaxed);
+    global_metrics.cold_obsolete_bytes.fetch_add(room.cold.obsolete_bytes, std::memory_order_relaxed);
+    eviction.loaded(room);
+    // tot ce are camera in jurnal e deja in starea ei; la recovery o spune replay_record
+    if (!recovery) room.logged = aof.position();
     room.state = RoomState::Active;
     return nullptr;
 }
@@ -65,10 +77,18 @@ bool Database::hibernate(Room& room) {
     room.state = RoomState::Hibernating;
     const size_t resident = room.keys.size();
     const size_t cost = room.keys_cost();
-    if (!SnapshotManager::hibernate_room(room, record_pool, snapshot_delay_ms_)) {
+    if (!EvictionManager::sync(room) ||
+        !SnapshotManager::hibernate_room(room, record_pool, watermark_, snapshot_delay_ms_)) {
         room.state = RoomState::Active;
         return false;
     }
+    EvictionManager::close(room);
+    EvictionManager::saved(room, room.cold.generation);
+    global_metrics.tombstones.fetch_sub(room.tombstones.size(), std::memory_order_relaxed);
+    global_metrics.cold_file_bytes.fetch_sub(room.cold.file_bytes, std::memory_order_relaxed);
+    global_metrics.cold_obsolete_bytes.fetch_sub(room.cold.obsolete_bytes, std::memory_order_relaxed);
+    room.cold = {};
+    room.tombstones = {};
     global_metrics.keys_in_ram.fetch_sub(resident, std::memory_order_relaxed);
     room.charge(-static_cast<long long>(cost));
     room.state = RoomState::Sleeping;
@@ -148,6 +168,21 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
     }
 
     return "-ERR unknown command\r\n";
+}
+
+// COMPACT: fiecare camera activa cu fisier cold; octetii recuperati in total
+std::string Database::handle_compact() {
+    if (rewrite_child_ > 0) return "-ERR AOF rewrite in progress, try again later\r\n"; // vezi execute_in_room
+    long long total = 0;
+    bool ok = true;
+    std::shared_lock rooms_lock(rooms_mutex);
+    for (const auto& [name, room] : rooms) {
+        std::lock_guard room_lock(room->room_mutex);
+        const long long reclaimed = EvictionManager::compact(*room, get_current_time_ms());
+        if (reclaimed < 0) ok = false;
+        else total += reclaimed;
+    }
+    return ok ? ":" + std::to_string(total) + "\r\n" : "-ERR compaction failed, previous cold file kept\r\n";
 }
 
 void Database::hibernate_inactive_rooms() {

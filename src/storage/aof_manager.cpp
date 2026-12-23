@@ -284,8 +284,8 @@ void AOFManager::report_locked(const char* what) {
 bool AOFManager::next_segment_locked(const uint64_t clock) {
     if (opened_ && fd_ < 0 && !open_locked()) return false; // taie si o inregistrare rupta
     const int old = ::open(AofFile{segment_}.path().c_str(), O_RDONLY);
-    // doar un director nou nu are nimic inainte de segmentul 1
-    const bool durable = old >= 0 ? fsutil::sync_fd(old) : errno == ENOENT && segment_ == 0;
+    // doar la pornire, fara niciun jurnal, nu exista nimic inaintea segmentului nou
+    const bool durable = old >= 0 ? fsutil::sync_fd(old) : errno == ENOENT && !opened_;
     if (!durable) report_locked("segmentul vechi nu poate fi sincronizat");
     if (old >= 0) ::close(old);
     if (!durable) return false;
@@ -427,7 +427,8 @@ bool AOFManager::flush() {
     return true;
 }
 
-uint64_t AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
+uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosition)>& replay,
+                             const uint64_t covered_segment) {
     // PER-4: un jurnal care exista dar nu poate fi citit opreste pornirea, neatins: altfel
     // serverul ar porni gol, iar prima rescriere ar inlocui istoricul
     const auto refuse = [](const std::string& what) {
@@ -437,6 +438,12 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&)>& replay
     };
     std::vector<AofFile> files, stale;
     if (std::string error; !list_aof(&files, &stale, &error)) refuse(error);
+    if (files.empty() && covered_segment > 0) {
+        segment_ = covered_segment;
+        needs_rewrite_ = true; // baza de la care porneste sirul nou
+    } else if (!files.empty() && files.back().number < covered_segment) {
+        refuse("jurnalul se opreste inaintea segmentului " + std::to_string(covered_segment) + ", numit de un snapshot");
+    }
 
     uint64_t clock = 0;
     size_t replayed = 0;
@@ -520,7 +527,7 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&)>& replay
 
                 AofRecord rec;
                 if (!build_record(fmt, tokens, &rec)) return corrupt("meta invalida sau lipsa");
-                replay(rec);
+                replay(rec, file.base ? kInBase : LogPosition{file.number, compacted + pos});
                 replayed++;
             }
         };
