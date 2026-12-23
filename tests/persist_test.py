@@ -29,6 +29,10 @@ Un crash intre rotatie, redenumirea bazei si stergeri nu pierde si nu invie nimi
 O coada rupta e acceptata doar in ultimul segment, un segment lipsa refuza pornirea,
 iar versiunile noi raman peste ceasul din header. Un peer la zi nu primeste nimic
 din nou dupa o rescriere.
+
+PER-7: cold storage-ul e al camerei, cu un fisier pe generatie. Compactarea scrie
+generatia urmatoare si o sterge pe cea veche, descriptorul e deschis doar cat camera e
+activa (redarea tine unul singur), iar in timpul rescrierii AOF nimic nu se compacteaza.
 """
 
 import os
@@ -160,7 +164,7 @@ def sec_cold_read_error(check):
         srv.start()
         c = Client(srv)
         c.cmd("MSET", "a", "1", "b", "2", "c", "3")
-        os.truncate(os.path.join(srv.workdir, "cold.bin"), 0)
+        os.truncate(os.path.join(srv.workdir, "room_default.1.cold"), 0)
         err = ("err", "ERR cold storage read error")
         replies = {"GET": c.cmd("GET", "a"), "SET": c.cmd("SET", "b", "x"), "DEL": c.cmd("DEL", "c")}
         for name, r in replies.items():
@@ -492,6 +496,101 @@ def sec_peer_after_rewrite(check):
         b.cleanup()
 
 
+def cold_files(srv):
+    return sorted(f for f in os.listdir(srv.workdir) if f.endswith(".cold") or f == "cold.bin")
+
+
+def open_cold_files(srv):
+    fds = f"/proc/{srv.proc.pid}/fd"
+    return sorted(os.path.basename(p) for p in (os.readlink(os.path.join(fds, fd)) for fd in os.listdir(fds)
+                                                if os.path.lexists(os.path.join(fds, fd))) if p.endswith(".cold"))
+
+
+def sec_cold_per_room(check):
+    # 0 chei pe camera: dupa fiecare comanda toate cheile ajung in cold storage
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
+    try:
+        for name in ("cold.bin", "room_gone.7.cold"):  # ramase de la o rulare sau versiune veche
+            with open(os.path.join(srv.workdir, name), "wb") as f:
+                f.write(b"x")
+        srv.start()
+        c = Client(srv)
+        check("PER-7: fisierele cold vechi dispar la pornire", cold_files(srv) == [], cold_files(srv))
+        for room in ("a", "b"):
+            c.cmd("ROOM", room)
+            c.cmd("SET", "k", "old")
+            c.cmd("SET", "k", room)
+        check("PER-7: un fisier pe camera", cold_files(srv) == ["room_a.1.cold", "room_b.1.cold"], cold_files(srv))
+        check("PER-7: ROOM.HIBERNATE a", c.cmd("ROOM.HIBERNATE", "a") == ("ok", "OK"))
+        check("PER-7: camera adormita nu tine descriptorul", open_cold_files(srv) == ["room_b.1.cold"], open_cold_files(srv))
+        r = c.cmd("COMPACT")
+        check("PER-7: COMPACT recupereaza din ambele camere", r[0] == "int" and r[1] > 0, r)
+        check("PER-7: doar generatia noua ramane", cold_files(srv) == ["room_a.2.cold", "room_b.2.cold"], cold_files(srv))
+        check("PER-7: compactarea nu lasa deschis fisierul camerei adormite",
+              open_cold_files(srv) == ["room_b.2.cold"], open_cold_files(srv))
+        rewrite(c)
+        for when in ("dupa COMPACT", "dupa rescriere si SIGKILL"):
+            for room in ("a", "b"):
+                c.cmd("ROOM", room)
+                check(f"PER-7: camera {room} {when}", c.cmd("GET", "k") == ("bulk", room.encode()))
+            kill_restart(srv)
+            c = Client(srv)
+    finally:
+        srv.cleanup()
+
+
+def sec_cold_many_rooms(check):
+    rooms = 40
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "0"}, keep_dir_on_retry=True)
+    try:
+        with open(os.path.join(srv.workdir, "appendonly.aof"), "wb") as f:
+            f.write(AOF_V3 + b"".join(resp_cmd(f"r{i % rooms}", "SET", f"k{i}", str(i), "SOMNIUM-META", "0", "1", "1")
+                                      for i in range(3 * rooms)))
+        srv.start()
+        c = Client(srv)
+        check("PER-7: redarea evicteaza in fisierul fiecarei camere", len(cold_files(srv)) == rooms, len(cold_files(srv)))
+        check("PER-7: redarea tine un singur fisier cold deschis", len(open_cold_files(srv)) <= 1, open_cold_files(srv))
+        wrong = []
+        for i in range(rooms):
+            c.cmd("ROOM", f"r{i}")
+            keys = [i, i + rooms, i + 2 * rooms]
+            if c.cmd("MGET", *[f"k{k}" for k in keys])[1] != [("bulk", str(k).encode()) for k in keys]:
+                wrong.append(i)
+        check("PER-7: fiecare camera isi citeste cheile", not wrong, wrong)
+    finally:
+        srv.cleanup()
+
+
+def sec_no_compact_during_rewrite(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "z")
+        c.cmd("MSET", *[x for i in range(10) for x in (f"e{i}", str(i))])
+        c.cmd("ROOM.HIBERNATE", "z")  # copilul ii deschide fisierul cold dupa nume
+        c.cmd("ROOM", "default")
+        cmds = [resp_cmd("MSET", *[x for i in range(b, b + 1000) for x in (f"k{i}", "v" * 100)])
+                for b in range(0, 200000, 1000)]
+        c.s.sendall(b"".join(cmds))
+        check("PER-7: set mare incarcat", all(c.read_reply() == ("ok", "OK") for _ in cmds))
+        c.cmd("REWRITEAOF")
+        r = c.cmd("COMPACT")
+        check("PER-7: rescrierea era in curs", rewriting(c))
+        check("PER-7: COMPACT refuzat in timpul rescrierii", r[0] == "err", r)
+        wait_rewrite(c)
+        check("PER-7: rescrierea a reusit", any(".base." in n for n in names(srv)), names(srv))
+        check("PER-7: COMPACT merge dupa rescriere", c.cmd("COMPACT")[0] == "int")
+        kill_restart(srv)
+        c = Client(srv)
+        c.cmd("ROOM", "z")
+        got = c.cmd("MGET", *[f"e{i}" for i in range(10)])[1]
+        check("PER-7: cheile reci ale camerei adormite supravietuiesc",
+              got == [("bulk", str(i).encode()) for i in range(10)], got)
+    finally:
+        srv.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -508,4 +607,7 @@ if __name__ == "__main__":
     run_with_retry(sec_segment_rules, fails)
     run_with_retry(sec_header_clock, fails)
     run_with_retry(sec_peer_after_rewrite, fails)
+    run_with_retry(sec_cold_per_room, fails)
+    run_with_retry(sec_cold_many_rooms, fails)
+    run_with_retry(sec_no_compact_during_rewrite, fails)
     report(fails, "persist")

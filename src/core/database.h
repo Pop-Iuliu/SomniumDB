@@ -20,13 +20,6 @@
 #include "room.h"
 #include "hlc.h"
 
-// versiunea CRDT a unei scrieri sau stergeri: (timestamp HLC, nod), ordonata lexicografic
-struct Version {
-    uint64_t ts = 0;
-    uint32_t node = 0;
-    auto operator<=>(const Version&) const = default;
-};
-
 class Database {
 private:
     // shared_ptr ca o comanda in curs sa poata supravietuii hibernarii
@@ -50,12 +43,8 @@ private:
     uint32_t local_node_id;     // SOMNIUM_NODE_ID: versiunea CRDT a scrierilor locale
     hlc::Clock clock_;          // versiunile scrierilor locale (thread-ul de comenzi)
 
-    // S13: delete markers versionate, doar cu replicare (camera -> cheie -> versiune).
-    // Un tombstone se uita cand versiunea lui e sub watermark: minimul frontierelor
-    // primite de la toti peer-ii (Wuu & Bernstein, PODC 1984). Thread-ul de comenzi.
-    std::unordered_map<std::string, std::unordered_map<std::string, Version>> tombstones_;
     std::unordered_map<uint32_t, uint64_t> frontiers_; // nod -> "toate scrierile mele <= F au ajuns"
-    uint64_t watermark_ = 0;
+    std::atomic<uint64_t> watermark_{0}; // S13: sub el, tombstone-urile (room.h) se uita
     size_t peer_count_;                                // intrarile valide din SOMNIUM_PEERS
     std::atomic<uint64_t> frontier_{0};                // frontiera locala, citita de replicator
     long long max_clock_offset_ms; // SOMNIUM_MAX_CLOCK_OFFSET_MS
@@ -78,6 +67,7 @@ private:
     // hibernate: false = snapshot esuat, camera ramane activa si citibila.
     const char* activate(Room& room, bool recovery = false);
     bool hibernate(Room& room);
+    std::shared_ptr<Room> replayed_; // camera ultimei inregistrari redate, vezi replay_record
     // creeaza la nevoie si activeaza, luand singur lock-ul camerei;
     // nullptr = camera e activa, altfel raspunsul de eroare
     const char* wake_room(const std::string& name);
@@ -122,18 +112,17 @@ private:
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.
-    Record* lookup(const std::string& room_name, Room& room, const std::string& key);
+    Record* lookup(Room& room, const std::string& key);
     // muta cheia din cold storage in RAM, fara verificarea expirarii; nullptr = nu e acolo
-    Record* reload(const std::string& room_name, Room& room, const std::string& key);
+    Record* reload(Room& room, const std::string& key);
     // versiunea unei scrieri primite: parsare stricta, format HLC, garda de viitor;
     // intoarce eroarea RESP sau "" la succes
     std::string incoming_version(const std::string& ts_arg, const std::string& node_arg, Version* out);
     // o scriere primita pierde fata de inregistrare, de tombstone, sau e sub watermark
-    bool stale(const std::string& room_name, const std::string& key, const Record* r, const Version& v) const;
-    const Version* find_tomb(const std::string& room_name, const std::string& key) const;
-    uint64_t tomb_ts(const std::string& room_name, const std::string& key) const;
-    void set_tomb(const std::string& room_name, const std::string& key, const Version& v);
-    void clear_tomb(const std::string& room_name, const std::string& key);
+    bool stale(const Room& room, const std::string& key, const Record* r, const Version& v) const;
+    static uint64_t tomb_ts(const Room& room, const std::string& key); // 0 = fara tombstone
+    void set_tomb(Room& room, const std::string& key, const Version& v);
+    static void clear_tomb(Room& room, const std::string& key);
     void collect_tombstones();
 
     // singurele locuri care schimba continutul RAM al unei camere, ca numarul
@@ -142,18 +131,19 @@ private:
     void set_value(Room& room, Record* r, const std::string& value);
     void erase(Room& room, std::unordered_map<std::string, Record*>::iterator it);
 
-    std::string handle_get(const std::string& room_name, Room& room, const std::vector<std::string>& args);
+    std::string handle_get(Room& room, const std::vector<std::string>& args);
     std::string handle_set(const std::string& room_name, Room& room, const std::vector<std::string>& args);
     std::string handle_mset(const std::string& room_name, Room& room, const std::vector<std::string>& args);
-    std::string handle_mget(const std::string& room_name, Room& room, const std::vector<std::string>& args);
-    std::string handle_exists(const std::string& room_name, Room& room, const std::vector<std::string>& args);
+    std::string handle_mget(Room& room, const std::vector<std::string>& args);
+    std::string handle_exists(Room& room, const std::vector<std::string>& args);
     std::string handle_expire(const std::string& room_name, Room& room, const std::vector<std::string>& args,
                               long long scale);
-    std::string handle_ttl(const std::string& room_name, Room& room, const std::vector<std::string>& args, bool millis);
+    std::string handle_ttl(Room& room, const std::vector<std::string>& args, bool millis);
     std::string handle_del(const std::string& room_name, Room& room, const std::vector<std::string>& args);
     std::string handle_crdtdel(const std::string& room_name, Room& room, const std::vector<std::string>& args);
     std::string handle_crdtmerge(const std::string& room_name, Room& room, const std::vector<std::string>& args);
     std::string handle_info();
+    std::string handle_compact();
     std::string handle_room_admin(const std::string& command, const std::vector<std::string>& args);
     std::string handle_room(int client_fd, const std::vector<std::string>& args);
     std::string handle_subscribe(int client_fd, const std::vector<std::string>& args);

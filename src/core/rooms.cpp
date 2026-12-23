@@ -69,6 +69,7 @@ bool Database::hibernate(Room& room) {
         room.state = RoomState::Active;
         return false;
     }
+    EvictionManager::close(room);
     global_metrics.keys_in_ram.fetch_sub(resident, std::memory_order_relaxed);
     room.charge(-static_cast<long long>(cost));
     room.state = RoomState::Sleeping;
@@ -148,6 +149,22 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
     }
 
     return "-ERR unknown command\r\n";
+}
+
+// COMPACT: fiecare camera cu fisier cold, si cele adormite; octetii recuperati in total
+std::string Database::handle_compact() {
+    if (rewrite_child_ > 0) return "-ERR AOF rewrite in progress, try again later\r\n"; // vezi execute_in_room
+    long long total = 0;
+    bool ok = true;
+    std::shared_lock rooms_lock(rooms_mutex);
+    for (const auto& [name, room] : rooms) {
+        std::lock_guard room_lock(room->room_mutex);
+        const long long reclaimed = EvictionManager::compact(*room, get_current_time_ms());
+        if (room->state == RoomState::Sleeping) EvictionManager::close(*room);
+        if (reclaimed < 0) ok = false;
+        else total += reclaimed;
+    }
+    return ok ? ":" + std::to_string(total) + "\r\n" : "-ERR compaction failed, previous cold file kept\r\n";
 }
 
 void Database::hibernate_inactive_rooms() {

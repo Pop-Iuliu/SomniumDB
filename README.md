@@ -37,9 +37,9 @@ Keys live in rooms (partitions). At most 3 rooms are active in RAM at once; idle
 When RAM limits are reached, SomniumDB seamlessly shifts cold keys to disk:
 
 * **CountMinSketch Algorithm:** Tracks access frequency to drive an approximate Least Frequently Used (LFU) eviction policy.
-* **Exact index:** An in-RAM `(room, key)` index points at the latest record in `cold.bin`, so a miss never touches the disk and a lookup reads exactly one record. A key lives in RAM or in cold storage, never both, so a deleted key can never resurface from disk.
+* **Exact index:** Each room has its own cold file, `room_<name>.<generation>.cold`, and an in-RAM index of its keys that points at the latest record in it, so a miss never touches the disk and a lookup reads exactly one record. A key lives in RAM or in cold storage, never both, so a deleted key can never resurface from disk.
 * **Full fidelity:** Value, absolute expiry and CRDT version travel with the record through eviction and reload.
-* **Compaction:** `COMPACT` rewrites only live records; the new file and index are published together, and a failed compaction keeps the old ones. It also runs on its own once obsolete records are more than half of `cold.bin` and at least 64 MB, so the file stays under twice the live cold data plus 64 MB; after a failure it waits until the file has grown by another 64 MB. Clients pause while it runs, longer with more live cold keys (measured: 0.7 to 1.3 s for 632k records of 120 bytes, 0.2 to 0.3 s for 126k records of 1 KB). Cold storage lasts for the process lifetime: on restart the AOF replays the full state and evicts as it goes, so keys over the memory budget start in cold storage.
+* **Compaction:** `COMPACT` rewrites only the live records of every room, each into the next generation of its file; the new file and index are published together, and a failed compaction keeps the old ones. It is refused while an AOF rewrite is running. A room is also compacted on its own once obsolete records are more than half of its file and at least 64 MB, so each file stays under twice the live cold data plus 64 MB; after a failure it waits until the file has grown by another 64 MB. Clients pause while it runs, longer with more live cold keys (measured: 0.7 to 1.3 s for 632k records of 120 bytes, 0.2 to 0.3 s for 126k records of 1 KB). Cold storage lasts for the process lifetime: on restart the AOF replays the full state and evicts as it goes, so keys over the memory budget start in cold storage.
 
 ### Built-in Observability & Metrics
 
@@ -77,7 +77,7 @@ Environment: `REDIS_PORT`, `SOMNIUM_BIND` (IPv4 address to listen on, default `1
 
 The AOF is a sequence of segments, `appendonly.<n>.aof`: every start and every rewrite opens the next one. A rewrite saves the current state as `appendonly.<n>.base.aof`, which replaces every file up to segment `n`. On startup the server replays the newest base and the segments after it; if one of them is missing, it refuses to start. An `appendonly.aof` from an older version is read as segment 0. Older versions cannot read the new files, so copy the data directory before upgrading if you may need to go back.
 
-Data files (`appendonly.*`, `room_*.bin`, `cold.bin`, replication offsets) are created readable by the server's user only. Files created by older versions keep their mode: run `chmod 600` on them once after upgrading.
+Data files (`appendonly.*`, `room_*.bin`, `room_*.cold`, replication offsets) are created readable by the server's user only. Files created by older versions keep their mode: run `chmod 600` on them once after upgrading.
 
 ---
 
@@ -168,7 +168,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md). The threat model an
 Deployment checklist:
 
 * Run the server as a dedicated non-root user.
-* Start it in a working directory owned by that user with mode `0700`: the data files (`appendonly.*`, `room_*.bin`, `cold.bin`) are written there.
+* Start it in a working directory owned by that user with mode `0700`: the data files (`appendonly.*`, `room_*.bin`, `room_*.cold`) are written there.
 * Set `SOMNIUM_PASSWORD` to a long random value (for example `openssl rand -hex 32`). Every client and replication peer that knows it is fully trusted.
 * Keep `SOMNIUM_BIND` and `SOMNIUM_METRICS_BIND` on localhost unless something outside the host needs them.
 * Firewall the server port (`6379` by default) and the metrics port (`9090`).

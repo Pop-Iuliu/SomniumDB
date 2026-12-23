@@ -5,6 +5,7 @@ build-tsan/
 cmake-build-*/
 .idea/
 *.bin
+*.cold
 appendonly.*
 dump.json
 AGENTS.md

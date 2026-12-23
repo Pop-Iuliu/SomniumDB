@@ -129,17 +129,18 @@ def sec2_replication(check):
 
 
 def sec3_file_modes(check):
-    srv = Server(env_extra=ENV)
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "0"})  # fisierul cold apare la prima evictare
     try:
         srv.start()
         c = Client(srv)
         c.cmd("ROOM", "r")
         c.cmd("SET", "k", "v")
         c.cmd("ROOM", "default")
+        c.cmd("SET", "k", "v")
         check("SEC-3: ROOM.HIBERNATE", c.cmd("ROOM.HIBERNATE", "r")[0] == "ok")
         check("SEC-3: COMPACT", c.cmd("COMPACT")[0] != "err")
         c.close()
-        for name in ("appendonly.1.aof", "room_r.bin", "cold.bin"):
+        for name in ("appendonly.1.aof", "room_r.bin", "room_default.2.cold"):
             path = os.path.join(srv.workdir, name)
             mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else None
             check(f"SEC-3: {name} are modul 0600", mode == 0o600, oct(mode) if mode else "lipseste")

@@ -4,7 +4,8 @@ Verifica: bugetul de 3 camere la creare si la trezire, izolarea datelor prin
 snapshot-uri, ROOMS / ROOM.INFO / ROOM.HIBERNATE / ROOM.WAKE, un esec de
 snapshot care lasa camera activa, si un stres marginit in care comenzile,
 INFO si inspectia ruleaza in timp ce watchdog-ul hiberneaza camere (CI il
-ruleaza si sub ThreadSanitizer).
+ruleaza si sub ThreadSanitizer). In stres ruleaza si evictarea, CRDTDEL si
+colectarea tombstone-urilor, care ating camera pe care watchdog-ul o hiberneaza.
 """
 
 import os
@@ -102,13 +103,16 @@ def sec_failed_snapshot(check):
 
 
 def sec_stress(check):
-    srv = Server(env_extra=ENV)
+    # 10 chei pe camera: restul stau in cold storage. Peer inaccesibil: DEL-urile lasa tombstone-uri
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_KEYS": "10", "SOMNIUM_PEERS": "127.0.0.1:1"})
     try:
         srv.start()
         c = Client(srv)
         for room in ("idle1", "idle2"):
             c.cmd("ROOM", room)
             c.cmd("SET", "k", room)
+            c.cmd("MSET", *[x for j in range(50) for x in (f"c{j}", room)])
+            c.cmd("DEL", "c0")
         c.cmd("ROOM", "busy")
 
         # watchdog-ul (tick 5s, prag 10s) hiberneaza camerele inactive in timp
@@ -118,6 +122,8 @@ def sec_stress(check):
         while time.time() < deadline:
             c.cmd("SET", f"b{i % 100}", str(i))
             c.cmd("GET", f"b{i % 100}")
+            c.cmd("CRDTDEL", f"b{(i + 50) % 100}", str(int(time.time() * 1000)), "2")
+            c.cmd("REPLFRONTIER", "2", str((int(time.time() * 1000) - 2000) << 16))  # colecteaza tombstone-urile
             c.cmd("INFO")
             st = states(c)
             i += 1
@@ -138,6 +144,9 @@ def sec_stress(check):
         for room in ("idle1", "idle2"):
             c.cmd("ROOM", room)
             check(f"{room} intacta dupa hibernare", c.cmd("GET", "k") == ("bulk", room.encode()))
+            got = c.cmd("MGET", *[f"c{j}" for j in range(50)])[1]
+            check(f"{room}: cheile din cold storage intacte, cea stearsa absenta",
+                  got == [("nil", None)] + [("bulk", room.encode())] * 49, got[:3])
         c.close()
     finally:
         srv.cleanup()

@@ -42,35 +42,32 @@ void Database::discard_active_snapshots() {
 bool Database::dump_state(const std::function<bool(const AofRecord&)>& write, const bool lock) {
     const long long now = get_current_time_ms();
     bool ok = true;
-    const auto emit = [&](const std::string& room, const std::string& key, const Record& r) {
-        if (ok && !r.expired(now)) ok = write({room, {"SET", key, r.value}, r.expire_at, r.timestamp_ms, r.node_id});
-    };
-
     {
         std::shared_lock rooms_lock(rooms_mutex, std::defer_lock);
         if (lock) rooms_lock.lock();
         for (const auto& [name, room] : rooms) {
             std::unique_lock room_lock(room->room_mutex, std::defer_lock);
             if (lock) room_lock.lock();
+            const auto emit = [&](const std::string& key, const Record& r) {
+                if (ok && !r.expired(now)) ok = write({name, {"SET", key, r.value}, r.expire_at, r.timestamp_ms, r.node_id});
+            };
             if (room->state == RoomState::Sleeping) {
                 Room snapshot(name);
                 if (SnapshotManager::wakeup_room(snapshot, record_pool) == SnapshotManager::Wake::Unreadable) {
                     ok = false; // snapshot ilizibil: AOF-ul vechi ramane singura copie
                 }
                 for (const auto& [key, r] : snapshot.keys) {
-                    emit(name, key, *r);
+                    emit(key, *r);
                     record_pool.destroy(r);
                 }
             } else {
-                for (const auto& [key, r] : room->keys) emit(name, key, *r);
+                for (const auto& [key, r] : room->keys) emit(key, *r);
+            }
+            if (ok && !EvictionManager::for_each(*room, emit)) ok = false;
+            for (const auto& [key, v] : room->tombstones) {
+                if (ok) ok = write({name, {"DEL", key}, 0, v.ts, v.node});
             }
             if (!ok) return false;
-        }
-    }
-    if (ok && !eviction.for_each(emit)) ok = false;
-    for (const auto& [room, keys] : tombstones_) {
-        for (const auto& [key, v] : keys) {
-            if (ok) ok = write({room, {"DEL", key}, 0, v.ts, v.node});
         }
     }
     return ok;
@@ -143,6 +140,13 @@ void Database::replay_record(const AofRecord& rec) {
     // si mutatiile din AOF se aplica peste el in ordinea istorica. Recovery-ul
     // trece peste bugetul de camere active: redarea nu are voie sa piarda mutatii.
     const std::shared_ptr<Room> room = find_room(rec.room, true);
+    // redarea tine active toate camerele: un singur fisier cold deschis, altfel
+    // mii de camere peste buget ar epuiza descriptorii
+    if (replayed_ && replayed_ != room) {
+        std::lock_guard previous(replayed_->room_mutex);
+        EvictionManager::close(*replayed_);
+    }
+    replayed_ = room;
     std::lock_guard room_lock(room->room_mutex);
     activate(*room, true);
     apply_record(rec, command, *room);
@@ -155,7 +159,7 @@ void Database::apply_record(const AofRecord& rec, const std::string& command, Ro
     // singur loc, deci o stergere sau o expirare o gaseste oriunde ar fi
     const auto find = [&](const std::string& key) {
         const auto it = room.keys.find(key);
-        return it != room.keys.end() ? it->second : reload(rec.room, room, key);
+        return it != room.keys.end() ? it->second : reload(room, key);
     };
 
     // starea rezultata, aplicata verbatim: valoare, termen absolut si versiune
@@ -166,7 +170,7 @@ void Database::apply_record(const AofRecord& rec, const std::string& command, Ro
         r->expire_at = rec.expire_at;
         r->timestamp_ms = hlc::normalize(ts);
         r->node_id = static_cast<uint32_t>(node);
-        clear_tomb(rec.room, key); // ca live: altfel rescrierea pune DEL-ul vechi dupa valoare
+        clear_tomb(room, key); // ca live: altfel rescrierea pune DEL-ul vechi dupa valoare
         clock_.observe(r->timestamp_ms); // dupa restart, scrierile locale depasesc istoricul
     };
 
@@ -203,7 +207,7 @@ void Database::apply_record(const AofRecord& rec, const std::string& command, Ro
     if ((command == "DEL" && rec.args.size() >= 2) || (command == "CRDTDEL" && rec.args.size() >= 4)) {
         if (find(rec.args[1])) erase(room, room.keys.find(rec.args[1]));
         const Version v{hlc::normalize(rec.timestamp_ms), rec.node_id};
-        set_tomb(rec.room, rec.args[1], v);
+        set_tomb(room, rec.args[1], v);
         clock_.observe(v.ts);
         return;
     }
