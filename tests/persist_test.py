@@ -46,12 +46,16 @@ bazele scrise de PER-6..9 se citesc in continuare.
 
 PER-11: o camera se copiaza in felii, intre comenzi. Ce se schimba pe parcurs nu se pierde si nu
 revine, iar snapshot-ul nu tine in RAM mai mult decat bugetul.
+
+Bugurile gasite de review: formatele vechi cu litere mici, un SOMNIUM_MAX_CLOCK_OFFSET_MS urias,
+un MSET cu o cheie repetata si o inregistrare mai mare decat un batch de replicare.
 """
 
 import os
 import random
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import threading
@@ -1278,6 +1282,106 @@ def sec_resync_bad_rooms(check):
         b.cleanup()
 
 
+def sec_old_formats(check):
+    # versiunile vechi scriau comanda asa cum a trimis-o clientul
+    v2 = [("default", "set", "k", "1"), ("other", "SET", "k", "2"), ("default", "set", "gone", "1"), ("default", "del", "gone")]
+    v1 = [("SET", "set", "1"), ("set", "k", "1"), ("SET", "gone", "1"), ("del", "gone")]  # prima cheie: "set"
+    for name, records, key in (("v2", v2, "k"), ("v1", v1, "set")):
+        srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+        try:
+            with open(os.path.join(srv.workdir, "appendonly.aof"), "wb") as f:
+                f.write(b"".join(resp_cmd(*r) for r in records))
+            srv.start()
+            c = Client(srv)
+            got = c.cmd("MGET", key, "k", "gone")
+            check(f"AOF {name} cu litere mici: datele se citesc",
+                  got == ("array", [("bulk", b"1"), ("bulk", b"1"), ("nil", None)]), got)
+            if name == "v2":
+                c.cmd("ROOM", "other")
+                check("AOF v2 cu litere mici: camera se pastreaza", c.cmd("GET", "k") == ("bulk", b"2"))
+            c.close()
+        finally:
+            srv.cleanup()
+
+
+def sec_huge_clock_offset(check):
+    srv = Server(env_extra={**ENV, "SOMNIUM_MAX_CLOCK_OFFSET_MS": str(2**63 - 1)})
+    try:
+        srv.start()
+        c = Client(srv)
+        now = str(int(time.time() * 1000))
+        reply = c.cmd("CRDTMERGE", "k", "v", now, "2")
+        check("SOMNIUM_MAX_CLOCK_OFFSET_MS urias: merge-ul e acceptat", reply == ("ok", "OK (State Converged)"), reply)
+        reply = c.cmd("REPLFRONTIER", "2", now)
+        check("SOMNIUM_MAX_CLOCK_OFFSET_MS urias: frontiera e acceptata", reply == ("ok", "OK"), reply)
+        c.close()
+    finally:
+        srv.cleanup()
+
+
+def sec_mset_repeated_key(check):
+    a, b = pair()
+    try:
+        a.start()
+        b.start()
+        ca, cb = Client(a), Client(b)
+        ca.cmd("MSET", "k", "1", "other", "x", "k", "2")
+        ca.cmd("SET", "last", "1")
+        wait_until(lambda: cb.cmd("GET", "last")[0] == "bulk", 30)
+        got = [x.cmd("MGET", "k", "other") for x in (ca, cb)]
+        check("MSET cu o cheie repetata: aceeasi valoare pe ambele noduri",
+              got == [("array", [("bulk", b"2"), ("bulk", b"x")])] * 2, got)
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
+def sec_big_record(check):
+    # peer-ul confirma tot pana la primul CRDTMERGE, apoi doar numara ce mai vine in acelasi batch
+    peer = socket.create_server(("127.0.0.1", 6393))
+    srv = Server(keep_dir_on_retry=True, env_extra={**ENV, "SOMNIUM_PEERS": "127.0.0.1:6393"})
+    got = []
+
+    def serve():
+        s, _ = peer.accept()
+        with s:
+            s.settimeout(30)
+            while b"CRDTMERGE" not in (data := s.recv(1 << 16)):
+                if not data:
+                    return
+                s.sendall(b"+OK\r\n")
+            total = len(data)
+            s.settimeout(1.5)
+            try:
+                while data := s.recv(1 << 20):
+                    total += len(data)
+            except TimeoutError:
+                pass
+            got.append(total)
+
+    try:
+        srv.start()
+        c = Client(srv)
+        c.s.settimeout(60)
+        c.cmd("SET", "big", b"x" * (5 << 20))
+        for i in range(40):
+            c.cmd("SET", f"k{i}", b"x" * (1 << 20))
+        c.close()
+        srv.stop()
+        srv.wait_port_free()
+        peer.close()  # si conexiunile ramase de la prima pornire
+        peer = socket.create_server(("127.0.0.1", 6393))
+        t = threading.Thread(target=serve)
+        t.start()
+        srv.start()
+        t.join(60)
+        check("o inregistrare de 5 MB nu trimite tot restul jurnalului deodata",
+              got and 5 << 20 < got[0] < 20 << 20, got)
+    finally:
+        srv.cleanup()
+        peer.close()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -1314,4 +1418,8 @@ if __name__ == "__main__":
     run_with_retry(sec_backlog_limit, fails)
     run_with_retry(sec_resync_from_snapshots, fails)
     run_with_retry(sec_resync_bad_rooms, fails)
+    run_with_retry(sec_old_formats, fails)
+    run_with_retry(sec_huge_clock_offset, fails)
+    run_with_retry(sec_mset_repeated_key, fails)
+    run_with_retry(sec_big_record, fails)
     report(fails, "persist")

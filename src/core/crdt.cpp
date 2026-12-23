@@ -33,7 +33,7 @@ std::string Database::incoming_version(const std::string& ts_arg, const std::str
     // versiunile in ms (clienti vechi) intra in formatul HLC; o versiune prea
     // departe in viitor ar ingheta cheia pentru totdeauna (nicio scriere n-ar mai castiga)
     ts = hlc::normalize(ts);
-    if (static_cast<long long>(hlc::physical_ms(ts)) > get_current_time_ms() + max_clock_offset_ms) {
+    if (static_cast<long long>(hlc::physical_ms(ts)) - get_current_time_ms() > max_clock_offset_ms) {
         return "-ERR timestamp too far in the future (SOMNIUM_MAX_CLOCK_OFFSET_MS)\r\n";
     }
     clock_.observe(ts);
@@ -101,7 +101,7 @@ std::string Database::handle_replfrontier(const std::vector<std::string>& args) 
     }
     // ca la incoming_version: o frontiera din viitor ar ridica watermark-ul peste scrieri
     // care inca n-au sosit (uitate apoi ca "prea vechi"), pana la restart
-    if (static_cast<long long>(hlc::physical_ms(f)) > get_current_time_ms() + max_clock_offset_ms) {
+    if (static_cast<long long>(hlc::physical_ms(f)) - get_current_time_ms() > max_clock_offset_ms) {
         return "-ERR frontier too far in the future (SOMNIUM_MAX_CLOCK_OFFSET_MS)\r\n";
     }
     // cel mult peer-ii configurati (si nodul local): altfel harta creste cu orice id inventat

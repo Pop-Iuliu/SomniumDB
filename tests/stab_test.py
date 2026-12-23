@@ -104,6 +104,97 @@ def sec_refused_writes(check):
         srv.cleanup()
 
 
+def sec_always_write_failure(check):
+    # sub `always`, un +OK inseamna "pe disc": un write() esuat inchide serverul, fara raspuns
+    srv = Server(env_extra={**ENV, "SOMNIUM_AOF_SYNC": "always"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("SET", "k", "old")
+        limit_file_size(srv, size(srv, "appendonly.1.aof") + 40000)
+        try:
+            reply = c.cmd("SET", "big", b"x" * 100000)
+        except ConnectionError:
+            reply = None
+        check("always: o scriere care nu a ajuns in AOF nu primeste raspuns", reply is None, reply)
+        c.close()
+        check("always: serverul iese cu codul 1", wait_until(lambda: srv.proc.poll() is not None, 5) and
+              srv.proc.returncode == 1, srv.proc.poll())
+        if srv.proc.poll() is None:
+            return
+
+        srv.wait_port_free()
+        srv.start()
+        c = Client(srv)
+        check("always, restart: scrierea confirmata exista, cealalta nu",
+              c.cmd("GET", "k") == ("bulk", b"old") and c.cmd("EXISTS", "big") == ("int", 0))
+        check("always, restart: scrierile merg", c.cmd("SET", "k", "new") == ("ok", "OK"))
+        c.close()
+    finally:
+        srv.cleanup()
+
+
+# fdatasync da EIO cat exista fisierul sync_fails in directorul de date
+FAILING_SYNC = b"""
+#include <errno.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int fdatasync(int fd) {
+    if (access("sync_fails", F_OK) == 0) { errno = EIO; return -1; }
+    return syscall(SYS_fdatasync, fd);
+}
+"""
+
+
+def sec_failed_sync(check):
+    # dupa un fdatasync esuat, kernelul poate sa fi aruncat paginile, iar urmatorul "reuseste"
+    # degeaba: scrierile se refuza pana cand starea din RAM ajunge in snapshot-uri
+    srv = Server(keep_dir_on_retry=True)
+    lib = os.path.join(srv.workdir, "sync.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-", "-o", lib], input=FAILING_SYNC, check=True)
+    srv.env_extra = {**ENV, "SOMNIUM_AOF_SYNC": "everysec", "SOMNIUM_AOF_SYNC_INTERVAL_MS": "50", "LD_PRELOAD": lib,
+                     "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "") + ":verify_asan_link_order=0"}
+    flag = os.path.join(srv.workdir, "sync_fails")
+
+    def refused(i=iter(range(10**9))):
+        reply = c.cmd("SET", f"probe{next(i)}", "v")
+        if reply == ("ok", "OK"):
+            return False
+        return reply[1].startswith("MISCONF")
+
+    try:
+        srv.start()
+        c = Client(srv)
+        open(flag, "w").close()
+        # prima scriere, deci nimic nu putea esua inaintea ei: confirmata, dar sincronizarea ei esueaza
+        check("scrierea de dinaintea esecului e confirmata", c.cmd("SET", "lost", "1") == ("ok", "OK"))
+        if not wait_until(refused, 5, 0.02):
+            return check("fdatasync esuat: scrierile sunt refuzate cu -MISCONF", False)
+        check("fdatasync esuat: citirile merg", c.cmd("GET", "lost") == ("bulk", b"1"))
+        check("fdatasync esuat: INFO si SAVE o spun",
+              b"ERORI SCRIERE" in c.cmd("INFO")[1] and c.cmd("SAVE")[0] == "err")
+        time.sleep(2.5)  # cateva checkpoint-uri esuate
+        check("fdatasync esuat: scrierile raman refuzate", refused())
+        check("fdatasync esuat: jurnalul nu se sterge", os.path.exists(os.path.join(srv.workdir, "appendonly.1.aof")))
+
+        os.unlink(flag)
+        check("disc revenit: scrierile sunt acceptate", wait_until(lambda: not refused(), 15))
+        # segmentul nesigur nu mai conteaza: tot ce tinea e in snapshot
+        check("disc revenit: segmentul nesincronizat e inlocuit de un checkpoint",
+              not os.path.exists(os.path.join(srv.workdir, "appendonly.1.aof")))
+        c.cmd("SET", "after", "1")
+        srv.proc.kill()
+        srv.proc.communicate()
+        srv.wait_port_free()
+        srv.start()
+        c = Client(srv)
+        check("disc revenit, SIGKILL: scrierile confirmate exista",
+              c.cmd("MGET", "lost", "after") == ("array", [("bulk", b"1")] * 2))
+        c.close()
+    finally:
+        srv.cleanup()
+
+
 def sec_aof_open_failure(check):
     # segmentul nou nu se poate crea (aici: director read-only la pornire). Fara lot ramas,
     # scrierile treceau de poarta, primeau +OK si se pierdeau; acum crearea se reincearca
@@ -456,7 +547,8 @@ def sec_accept_backoff(check):
 
 def main():
     fails = []
-    for sec in (sec_torn_aof, sec_refused_writes, sec_aof_open_failure, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
+    for sec in (sec_torn_aof, sec_refused_writes, sec_always_write_failure, sec_failed_sync,
+                sec_aof_open_failure, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
                 sec_cold_autocompact_failure, sec_incremental_expiry, sec_replication_misaligned_offset,
                 sec_fd_limit, sec_accept_backoff):
         run_with_retry(sec, fails)

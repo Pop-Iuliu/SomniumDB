@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <fcntl.h>
 #include <netdb.h>
@@ -361,8 +363,11 @@ bool Replicator::ship(Peer& peer) {
                 } else {
                     // SET si CRDTMERGE: o pereche; MSET: toate perechile, cu aceeasi versiune
                     const size_t pairs_end = cmd == "MSET" ? n - 4 : (cmd == "SET" || cmd == "CRDTMERGE") ? 4 : 0;
-                    for (size_t i = 2; i + 1 < pairs_end; i += 2) {
-                        send({"CRDTMERGE", t[i], t[i + 1], t[n - 2], t[n - 1], t[n - 3]});
+                    // o cheie repetata: doar ultima valoare; la versiuni egale, peer-ul o pastreaza pe prima
+                    std::unordered_set<std::string_view> seen;
+                    for (size_t i = pairs_end; i >= 4; i -= 2) {
+                        if (!seen.insert(t[i - 2]).second) continue;
+                        send({"CRDTMERGE", t[i - 2], t[i - 1], t[n - 2], t[n - 1], t[n - 3]});
                     }
                 }
             }
@@ -372,9 +377,9 @@ bool Replicator::ship(Peer& peer) {
         return expected;
     };
     size_t expected = read_ok ? build() : 0;
-    if (read_ok && marks.empty() && !misaligned && buf.size() < size - peer.offset) {
-        // o singura inregistrare mai mare decat un batch: o citim intreaga
-        buf.assign(size - peer.offset, '\0');
+    while (read_ok && marks.empty() && !misaligned && buf.size() < size - peer.offset) {
+        // o inregistrare mai mare decat un batch: bufferul se dubleaza pana incape, nu tot restul fisierului
+        buf.assign(std::min(size - peer.offset, 2 * buf.size()), '\0');
         read_ok = fsutil::pread_all(peer.log, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
         expected = read_ok ? build() : 0;
     }

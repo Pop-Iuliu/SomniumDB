@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cerrno>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <chrono>
@@ -20,8 +21,9 @@ namespace {
     constexpr char kMetaToken[] = "SOMNIUM-META";
     constexpr size_t kFlushBytes = 1 << 16; // peste atat, append() scrie singur
 
-    // comenzi de scriere: doar ele apar in AOF (in ambele formate vechi)
-    bool is_write_cmd(const std::string& c) {
+    // comenzi de scriere: doar ele apar in AOF (in ambele formate vechi), scrise cum le-a trimis clientul
+    bool is_write_cmd(std::string c) {
+        std::ranges::transform(c, c.begin(), ::toupper);
         return c == "SET" || c == "DEL" || c == "CRDTMERGE";
     }
 
@@ -242,15 +244,14 @@ void AOFManager::sync_worker() {
         if (dur_us > sync_interval_ms_ * 1000) {
             global_metrics.aof_sync_overruns.fetch_add(1, std::memory_order_relaxed);
         }
-        // doar generatia capturata: un fd inlocuit intre timp nu marcheaza fisierul nou
-        if (dupfd >= 0 && generation == generation_) {
-            if (!ok) {
-                healthy_ = false;
-                fprintf(stderr, "AOF: fdatasync a esuat: %s (persistenta suspecta!)\n", strerror(sync_errno));
-            } else if (offset > synced_) {
-                synced_ = offset;
-                last_sync_epoch_ms_ = now_ms();
-            }
+        if (dupfd >= 0 && !ok) {
+            ++failed_syncs_; // si pentru un segment inlocuit intre timp: inregistrarile lui conteaza
+            fprintf(stderr, "AOF: fdatasync a esuat: %s; scrierile sunt refuzate pana la un checkpoint reusit\n",
+                    strerror(sync_errno));
+        } else if (dupfd >= 0 && generation == generation_ && offset > synced_) {
+            // doar generatia capturata: un fd inlocuit intre timp nu marcheaza fisierul nou
+            synced_ = offset;
+            last_sync_epoch_ms_ = now_ms();
         }
         publish_sync_locked();
 
@@ -277,6 +278,7 @@ bool AOFManager::next_segment_locked(const uint64_t clock) {
     // doar la pornire, fara niciun jurnal, nu exista nimic inaintea segmentului nou
     const bool durable = old >= 0 ? fsutil::sync_fd(old) : errno == ENOENT && !opened_;
     if (!durable) report_locked("segmentul vechi nu poate fi sincronizat");
+    if (!durable && old >= 0) ++failed_syncs_; // a doua incercare ar reusi degeaba
     if (old >= 0) ::close(old);
     if (!durable) return false;
 
@@ -381,6 +383,11 @@ bool AOFManager::flush() {
         // o taie inainte de orice scriere, iar la un crash recovery-ul o vede drept coada
         healthy_ = false;
         report_locked("scriere esuata");
+        // apelantul trimite raspunsurile oricum; sub `always` ele promit ca scrierea e pe disc
+        if (sync_policy_ == SyncPolicy::Always) {
+            fflush(stdout);
+            _exit(1);
+        }
         ::close(fd_);
         fd_ = -1;
         bump_generation_locked();
@@ -509,8 +516,9 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
                     if (file.number != 0 || file.base) return corrupt("header lipsa");
                     // fara header: formatele vechi. Distinctia v1/v2 se stabileste o
                     // singura data, pe prima inregistrare (nu per comanda, ca inainte):
-                    // in v2, comanda e al doilea token; in v1, primul.
-                    fmt = tokens.size() >= 2 && is_write_cmd(tokens[1]) ? Fmt::V2 : Fmt::V1;
+                    // in v2, comanda e al doilea token; in v1, primul. SET set v: v1, cu cheia "set"
+                    fmt = tokens.size() >= 2 && is_write_cmd(tokens[1]) &&
+                          (!is_write_cmd(tokens[0]) || std::isupper(static_cast<unsigned char>(tokens[1][0]))) ? Fmt::V2 : Fmt::V1;
                     printf("AOF: %s are formatul vechi %s; starea se salveaza in snapshot-uri\n", path.c_str(), fmt == Fmt::V2 ? "v2" : "v1");
                     needs_checkpoint_ = true;
                 }
@@ -547,6 +555,9 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
 bool AOFManager::rotate(const uint64_t clock) {
     // un lot care nu se poate scrie acum pleaca in segmentul nou, tot in ordine
     if (!pending_.empty()) flush();
+    // un esec de dupa citirea asta poate fi al segmentului nou: cere inca un checkpoint
+    rotated_failures_ = failed_syncs_;
+    next_save_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     std::lock_guard lock(mutex_);
     since_checkpoint_ = 0;
     return next_segment_locked(clock);
@@ -554,6 +565,7 @@ bool AOFManager::rotate(const uint64_t clock) {
 
 void AOFManager::checkpointed(const uint64_t bytes) {
     checkpoint_bytes_ = bytes;
+    saved_failures_ = rotated_failures_;
     publish_sizes();
 }
 

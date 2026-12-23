@@ -84,15 +84,18 @@ public:
     // Group commit (ca aof_buf din Redis): tot ce s-a adunat de la ultimul flush pleaca
     // intr-un singur write(), cu un singur fdatasync sub `always`. Apelantul il cheama
     // inainte sa trimita raspunsurile, deci niciun ack nu pleaca inaintea scrierii.
-    // Un write() esuat pastreaza lotul in pending_, iar urmatorul flush il reincearca.
+    // Un write() esuat pastreaza lotul in pending_, iar urmatorul flush il reincearca; sub
+    // `always` opreste procesul, ca niciun ack sa nu plece.
     bool flush();
 
-    // STAB-4 (D1): false = ultima scriere a esuat si lotul ei inca nu a ajuns in fisier.
+    // STAB-4 (D1): false = ultima scriere a esuat si lotul ei inca nu a ajuns in fisier, sau un
+    // fdatasync a esuat (sync_lost()).
     // Fiecare apel il reincearca; cat ramane false, comenzile de scriere se refuza
     // inainte sa schimbe RAM-ul. Doar thread-ul de comenzi. Intre doua flush-uri ale
     // buclei lotul se reincearca o singura data: un pipeline de scrieri refuzate nu
     // il rescrie la fiecare comanda.
     bool writable() {
+        if (sync_lost()) return false;
         if (fd_ >= 0) return true;
         if (retried_) return false;
         const bool ok = flush();
@@ -113,7 +116,9 @@ public:
 
     // checkpoint automat: jurnalul de la ultima incercare a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES
     // (implicit 64 MB) si de marimea ultimului checkpoint, deci scrisul in plus e cel mult dublu
+    // sau, dupa un fdatasync esuat, cel mult o incercare pe secunda
     bool checkpoint_due() const {
+        if (sync_lost()) return std::chrono::steady_clock::now() >= next_save_;
         return since_checkpoint_ >= rewrite_min_ && since_checkpoint_ >= checkpoint_bytes_;
     }
 
@@ -127,7 +132,7 @@ public:
     // un peer a primit intre timp segmente pastrate pentru el
     bool release_due() const { return oldest_kept_ < peers_need.load(std::memory_order_relaxed); }
 
-    bool healthy() const { return healthy_; }
+    bool healthy() const { return healthy_ && !sync_lost(); }
     SyncPolicy policy() const { return sync_policy_; }
     const char* policy_name() const;
 
@@ -151,6 +156,13 @@ private:
     int sync_delay_ms_; // SOMNIUM_AOF_SYNC_DELAY_MS: intarziere de test in fdatasync
     std::chrono::steady_clock::time_point next_attempt_{};
     std::atomic<bool> healthy_{true}; // citit fara mutex de thread-ul de comenzi
+    // Dupa un fdatasync esuat, Linux poate sa fi aruncat paginile murdare, iar urmatorul reuseste
+    // fara ele. Datele mai sunt in RAM: un checkpoint reusit, inceput dupa esec, le salveaza.
+    std::atomic<uint64_t> failed_syncs_{0};
+    uint64_t rotated_failures_ = 0; // failed_syncs_ la inceputul ultimului checkpoint
+    uint64_t saved_failures_ = 0;   // cele acoperite de un checkpoint reusit
+    std::chrono::steady_clock::time_point next_save_{};
+    bool sync_lost() const { return failed_syncs_ != saved_failures_; }
     bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
     bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
     bool needs_checkpoint_ = false;
