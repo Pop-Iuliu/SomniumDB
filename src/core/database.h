@@ -186,6 +186,7 @@ public:
 
     // versiunea pana la care toate scrierile locale sunt deja in AOF (pentru REPLFRONTIER)
     const std::atomic<uint64_t>& replication_frontier() const { return frontier_; }
+    std::atomic<uint64_t>& replication_needed() { return aof.peers_need; }
 
     void hibernate_inactive_rooms();
     void clean_expired_keys();

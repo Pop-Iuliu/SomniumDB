@@ -37,6 +37,10 @@ activa (redarea tine unul singur), iar in timpul rescrierii AOF nimic nu se comp
 PER-8: snapshot-ul e un checkpoint. O camera adormita ramane adormita la restart, cu
 cheile cold, termenele, versiunile si stergerile ei; orice octet schimbat din snapshot e
 detectat; un crash in timpul hibernarii sau al compactarii nu pierde si nu invie nimic.
+
+PER-9: segmentele inlocuite raman pana le primeste peer-ul, in limita
+SOMNIUM_REPL_BACKLOG_BYTES. Un peer oprit mai putin primeste doar diferenta, cu tot cu
+stergeri; unul gol sau ramas in urma primeste tot, din snapshot-uri si din jurnal.
 """
 
 import os
@@ -887,6 +891,198 @@ def sec_v2_snapshot(check):
         srv.cleanup()
 
 
+def pair(**env_a):
+    def node(node_id, port, peer_port, **env):
+        return Server(port=port, keep_dir_on_retry=True, env_extra={
+            "SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": str(node_id), "SOMNIUM_PEERS": f"127.0.0.1:{peer_port}", **env})
+    return node(1, 6391, 6392, **env_a), node(2, 6392, 6391)
+
+
+def wipe(srv):
+    for f in os.listdir(srv.workdir):
+        if f.startswith(("appendonly.", "room_", "replication_")):
+            os.unlink(os.path.join(srv.workdir, f))
+
+
+def server_log(srv):
+    with open(os.path.join(srv.workdir, "server.0.log"), "rb") as f:
+        return f.read()
+
+
+def segments(srv):  # segmentele inlocuite de baza, inca pe disc
+    base = max(int(n.split(".")[1]) for n in names(srv) if ".base." in n)
+    return [n for n in names(srv) if ".base." not in n and int(n.split(".")[1]) <= base]
+
+
+def sec_backlog(check):
+    a, b = pair()
+    try:
+        a.start()
+        b.start()
+        ca = Client(a)
+        ca.cmd("MSET", "pre", "1", "gone", "1")
+        check("PER-9: pregatire", wait_until(lambda: Client(b).cmd("GET", "gone") == ("bulk", b"1")))
+        time.sleep(1.2)
+        b.stop()
+        ca.cmd("DEL", "gone")
+        ca.cmd("SET", "post1", "1")
+        rewrite(ca)
+        ca.cmd("SET", "post2", "1")
+        rewrite(ca)
+        kept = segments(a)
+        check("PER-9: segmentele asteptate raman dupa doua rescrieri", len(kept) == 2, names(a))
+        check("PER-9: o singura baza", len([n for n in names(a) if ".base." in n]) == 1, names(a))
+        kill_restart(a)
+        check("PER-9: ...si dupa restart", segments(a) == kept, names(a))
+
+        b.wait_port_free()
+        b.start()
+        cb = Client(b)
+        check("PER-9: peer-ul oprit primeste diferenta, cu tot cu stergere",
+              wait_until(lambda: cb.cmd("MGET", "pre", "gone", "post1", "post2")[1] ==
+                         [("bulk", b"1"), ("nil", None), ("bulk", b"1"), ("bulk", b"1")], timeout=15))
+        ca = Client(a)
+        check("PER-9: segmentele primite se sterg", wait_until(lambda: ca.cmd("PING") and segments(a) == []), names(a))
+        rewrite(ca)
+        check("PER-9: un peer la zi nu tine segmentul abia inchis",
+              wait_until(lambda: ca.cmd("PING") and segments(a) == []), names(a))
+        time.sleep(1.2)
+
+        # doar diferenta: B, golit cat e oprit, nu mai primeste ce avea confirmat
+        b.stop()
+        ca.cmd("SET", "post3", "1")
+        rewrite(ca)
+        wipe(b)
+        b.wait_port_free()
+        b.start()
+        cb = Client(b)
+        check("PER-9: diferenta ajunge", wait_until(lambda: cb.cmd("GET", "post3") == ("bulk", b"1"), timeout=15))
+        time.sleep(1.2)
+        got = cb.cmd("MGET", "pre", "post1", "post2")[1]
+        check("PER-9: ...si nimic altceva", got == [("nil", None)] * 3, got)
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
+def sec_backlog_limit(check):
+    limit = 100000
+    a, b = pair(SOMNIUM_REPL_BACKLOG_BYTES=str(limit))
+    try:
+        a.start()
+        b.start()
+        ca = Client(a)
+        ca.cmd("SET", "k", "0")
+        check("PER-9: pregatire limita", wait_until(lambda: Client(b).cmd("GET", "k") == ("bulk", b"0")))
+        time.sleep(1.2)
+        b.stop()
+        most = 0
+        for i in range(8):
+            for j in range(4):
+                ca.cmd("SET", "k", f"{i}{j}" * 5000)
+            rewrite(ca)
+            most = max(most, sum(os.path.getsize(os.path.join(a.workdir, n)) for n in segments(a)))
+        check("PER-9: un peer mort nu tine pe disc mai mult decat limita", 0 < most <= limit, most)
+        numbers = sorted(int(n.split(".")[1]) for n in names(a) if ".base." not in n)
+        check("PER-9: sirul pastrat nu are goluri", numbers == list(range(numbers[0], numbers[-1] + 1)), numbers)
+        b.wait_port_free()
+        wipe(b)
+        b.start()
+        cb = Client(b)
+        check("PER-9: peer-ul ramas in urma converge",
+              wait_until(lambda: cb.cmd("GET", "k") == ("bulk", b"73" * 5000), timeout=40))
+        a.stop()
+        check("PER-9: log-ul spune ca segmentele s-au sters", b"SOMNIUM_REPL_BACKLOG_BYTES)" in server_log(a))
+        check("PER-9: log-ul spune ca peer-ul trebuie golit", b"trebuie golit" in server_log(a))
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
+def sec_resync_from_snapshots(check):
+    # 2 camere adormite, cu chei cold; jurnalul e inlocuit cu unul gol, ca dupa PER-10: tot ce
+    # primeste peer-ul despre ele vine din snapshot-uri
+    a, b = pair(SOMNIUM_MAX_KEYS="2")
+    try:
+        a.start()
+        ca = Client(a)
+        for room in ("x", "y"):
+            ca.cmd("ROOM", room)
+            ca.cmd("MSET", *[v for i in range(6) for v in (f"k{i}", f"{room}{i}")])
+            ca.cmd("SET", "ttl", "v", "PX", "600000")
+            ca.cmd("CRDTMERGE", "foreign", "v", str(int(time.time() * 1000)), "9")
+            ca.cmd("SET", "gone", "v")
+            ca.cmd("DEL", "gone")
+            ca.cmd("ROOM.HIBERNATE", room)
+        a.stop()
+        last = max(int(n.split(".")[1]) for n in names(a))
+        for path in aof_paths(a.workdir):
+            os.unlink(path)
+        clock = int(time.time() * 1000) << 16
+        plant(a, **{f"base{last}": v4(clock), f"seg{last + 1}": v4(clock)})
+        a.wait_port_free()
+        a.start()
+        ca = Client(a)
+        ca.cmd("SET", "tail", "1")
+        check("PER-9: camerele sunt adormite la sursa", room_states(ca).get("x") == b"sleeping", room_states(ca))
+
+        b.start()
+        cb = Client(b)
+        old = str(int(time.time() * 1000) - 60000)
+        for room in ("x", "y"):
+            cb.cmd("ROOM", room)
+            want = [("bulk", f"{room}{i}".encode()) for i in range(6)]
+            check(f"PER-9: camera {room} ajunge la peer-ul gol, cu cheile cold",
+                  wait_until(lambda: cb.cmd("MGET", *[f"k{i}" for i in range(6)])[1] == want, timeout=20))
+            check(f"PER-9: {room}: termenul", 0 < cb.cmd("PTTL", "ttl")[1] <= 600000)
+            check(f"PER-9: {room}: stergerea", wait_until(
+                lambda: "Ignored" in cb.cmd("CRDTMERGE", "gone", "stale", old, "1")[1]))
+            check(f"PER-9: {room}: scrierile altui nod nu se trimit mai departe", cb.cmd("GET", "foreign")[0] == "nil")
+        cb.cmd("ROOM", "default")
+        check("PER-9: jurnalul de dupa snapshot-uri", wait_until(lambda: cb.cmd("GET", "tail") == ("bulk", b"1"), timeout=15))
+        check("PER-9: resincronizarea nu trezeste camerele sursei", room_states(ca).get("x") == b"sleeping", room_states(ca))
+
+        # pozitia e salvata: dupa restart pleaca doar scrierile noi, iar o camera trimisa din
+        # snapshot isi trimite in continuare jurnalul
+        time.sleep(1.2)
+        kill_restart(a)
+        ca = Client(a)
+        ca.cmd("ROOM", "x")
+        ca.cmd("SET", "k0", "new")
+        ca.cmd("DEL", "k1")
+        cb.cmd("ROOM", "x")
+        check("PER-9: scrierile si stergerile de dupa resincronizare", wait_until(
+            lambda: cb.cmd("MGET", "k0", "k1")[1] == [("bulk", b"new"), ("nil", None)], timeout=20))
+        check("PER-9: o singura resincronizare", b"trebuie golit" not in server_log(a))
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
+def sec_resync_bad_rooms(check):
+    a, b = pair(SOMNIUM_MAX_KEYS="1")
+    try:
+        a.start()
+        ca = Client(a)
+        for room in ("bad", "nocold", "ok"):
+            ca.cmd("ROOM", room)
+            ca.cmd("MSET", "k1", room, "k2", room, "k3", room)
+            ca.cmd("ROOM.HIBERNATE", room)
+        with open(os.path.join(a.workdir, "room_bad.bin"), "r+b") as f:
+            f.seek(-9, 2)
+            f.write(b"!")
+        os.unlink(os.path.join(a.workdir, "room_nocold.1.cold"))
+        b.start()
+        cb = Client(b)
+        for room in ("ok", "bad", "nocold"):  # ultimele doua: din jurnal, care le are inca
+            cb.cmd("ROOM", room)
+            check(f"PER-9: camere stricate la sursa: {room} converge",
+                  wait_until(lambda: cb.cmd("MGET", "k1", "k2", "k3")[1] == [("bulk", room.encode())] * 3, timeout=40))
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -913,4 +1109,8 @@ if __name__ == "__main__":
     run_with_retry(sec_random_kills, fails)
     run_with_retry(sec_log_missing, fails)
     run_with_retry(sec_v2_snapshot, fails)
+    run_with_retry(sec_backlog, fails)
+    run_with_retry(sec_backlog_limit, fails)
+    run_with_retry(sec_resync_from_snapshots, fails)
+    run_with_retry(sec_resync_bad_rooms, fails)
     report(fails, "persist")

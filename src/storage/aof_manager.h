@@ -11,6 +11,7 @@
 #include <vector>
 #include "../config.h"
 #include "../core/record.h"
+#include "aof_files.h"
 
 // O mutatie persistata: comanda tintita intr-o camera plus starea REZULTATA.
 // Meta-informatia (expirare absoluta, timestamp CRDT, nod) calatoreste cu
@@ -101,7 +102,7 @@ public:
 
     // Rescriere: start_rewrite trece pe segmentul n+1, starea curenta se scrie intr-un
     // fisier temporar, iar commit_rewrite il publica atomic ca baza n si sterge ce
-    // inlocuieste ea. Un esec in orice punct lasa toate segmentele in uz.
+    // inlocuieste ea (vezi drop_replaced). Un esec in orice punct lasa toate segmentele in uz.
     bool start_rewrite(uint64_t clock);
     bool append_rewrite(const AofRecord& rec);
     bool commit_rewrite();
@@ -123,6 +124,12 @@ public:
     bool rewrite_due() const {
         return total_bytes() >= rewrite_min_ && total_bytes() >= 2 * base_size_;
     }
+
+    // PER-9: cel mai vechi segment de care un peer mai are nevoie (UINT64_MAX = niciunul), scris
+    // de replicator. 0 la pornire, cat pozitiile peer-ilor nu sunt inca citite
+    std::atomic<uint64_t> peers_need;
+    // sterge segmentele pastrate pe care toti peer-ii le-au primit intre timp
+    void release_segments();
 
     bool healthy() const { return healthy_; }
     SyncPolicy policy() const { return sync_policy_; }
@@ -157,6 +164,7 @@ private:
     uint64_t closed_bytes_ = 0;     // baza si segmentele inchise
     uint64_t base_size_ = 0;        // totalul dupa ultima rescriere (sau la pornire)
     uint64_t rewrite_min_; // SOMNIUM_AOF_REWRITE_MIN_BYTES
+    uint64_t backlog_;     // SOMNIUM_REPL_BACKLOG_BYTES
 
     uint64_t total_bytes() const { return closed_bytes_ + size_.load(std::memory_order_relaxed); }
     void publish_sizes() const;
@@ -173,5 +181,8 @@ private:
     void abort_locked(); // elibereaza rewrite_fd_ + tmp; presupune mutex_ prins
     bool open_locked();  // deschide fd_; presupune mutex_ prins
     bool next_segment_locked(uint64_t clock); // presupune mutex_ prins
+    // sterge ce a inlocuit baza, in afara segmentelor pe care le mai asteapta un peer (pana la backlog_)
+    void drop_replaced(const std::vector<AofFile>& stale);
+    uint64_t oldest_kept_ = UINT64_MAX; // primul segment pastrat pentru un peer; UINT64_MAX = niciunul
     void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };

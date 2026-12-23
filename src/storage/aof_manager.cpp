@@ -69,10 +69,12 @@ namespace {
 } // namespace
 
 AOFManager::AOFManager(const Config& cfg)
-    : sync_policy_(cfg.aof_sync),
+    : peers_need(cfg.peers.empty() ? UINT64_MAX : 0),
+      sync_policy_(cfg.aof_sync),
       sync_interval_ms_(cfg.aof_sync_interval_ms),
       sync_delay_ms_(cfg.aof_sync_delay_ms),
-      rewrite_min_(cfg.aof_rewrite_min_bytes) {
+      rewrite_min_(cfg.aof_rewrite_min_bytes),
+      backlog_(cfg.repl_backlog_bytes) {
     next_attempt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(sync_interval_ms_);
     if (sync_policy_ == SyncPolicy::Everysec) {
         sync_thread_ = std::thread([this] { sync_worker(); });
@@ -551,11 +553,48 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
     // ca Redis: dimensiunea de la pornire e baza pentru rescrierea automata
     base_size_ = closed_bytes_;
     // un crash intre redenumirea bazei si stergerea segmentelor pe care le inlocuieste
-    if (corrupt_.empty()) {
-        for (const AofFile& file : stale) ::unlink(file.path().c_str());
-    }
+    if (!needs_rewrite_) drop_replaced(stale);
     replaying_ = false;
     return clock;
+}
+
+// De la cel mai vechi: un peer deduce din lipsa segmentului urmator ca a ajuns la capat, deci
+// sirul pastrat nu are voie sa aiba goluri.
+void AOFManager::drop_replaced(const std::vector<AofFile>& stale) {
+    // un jurnal corupt sau in format vechi nu se poate trimite: peer-ii reiau de la baza noua
+    const uint64_t need = needs_rewrite_ ? UINT64_MAX : peers_need.load();
+    const auto wanted = [&](const AofFile& f) { return !f.base && f.number >= need; };
+    std::error_code ec;
+    const auto size = [&](const AofFile& f) {
+        const auto n = std::filesystem::file_size(f.path(), ec);
+        return ec ? 0 : static_cast<uint64_t>(n);
+    };
+    uint64_t kept = 0;
+    for (const AofFile& f : stale) kept += wanted(f) ? size(f) : 0;
+    size_t dropped = 0;
+    oldest_kept_ = UINT64_MAX;
+    for (const AofFile& f : stale) {
+        if (wanted(f)) {
+            if (kept <= backlog_) {
+                oldest_kept_ = std::min(oldest_kept_, f.number);
+                continue;
+            }
+            kept -= size(f);
+            ++dropped;
+        }
+        ::unlink(f.path().c_str());
+    }
+    if (dropped > 0) {
+        printf("AOF: %zu segment(e) asteptate de un peer sterse (SOMNIUM_REPL_BACKLOG_BYTES)\n", dropped);
+    }
+}
+
+void AOFManager::release_segments() {
+    if (oldest_kept_ >= peers_need.load(std::memory_order_relaxed)) return;
+    oldest_kept_ = UINT64_MAX; // o eroare de citire a directorului nu se reia la fiecare comanda
+    std::vector<AofFile> live, stale;
+    std::string error;
+    if (list_aof(&live, &stale, &error)) drop_replaced(stale);
 }
 
 bool AOFManager::start_rewrite(const uint64_t clock) {
@@ -654,7 +693,7 @@ bool AOFManager::commit_rewrite() {
     std::vector<AofFile> live, stale;
     std::string error;
     list_aof(&live, &stale, &error); // ce ramane nesters acum sterge pornirea urmatoare
-    for (const AofFile& file : stale) ::unlink(file.path().c_str());
+    drop_replaced(stale);
 
     corrupt_.clear();
     needs_rewrite_ = false;

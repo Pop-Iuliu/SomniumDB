@@ -324,7 +324,7 @@ int main() {
     watchdog.start();
 
     // replicare CRDT catre SOMNIUM_PEERS (nimic fara peers)
-    static Replicator replicator(db->replication_frontier(), cfg, g_tls);
+    static Replicator replicator(db->replication_frontier(), db->replication_needed(), cfg, g_tls);
     replicator.start();
 
     bool first_wait = true; // doar prima asteptare e sensibila la CQE-uri pierdute

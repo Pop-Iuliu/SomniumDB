@@ -1,5 +1,8 @@
 #include "replicator.h"
+#include "aof_manager.h"
+#include "eviction_manager.h"
 #include "fs_util.h"
+#include "snapshot_manager.h"
 #include "../core/resp.h"
 #include "../server/metrics.h"
 #include <algorithm>
@@ -77,8 +80,10 @@ namespace {
     }
 } // namespace
 
-Replicator::Replicator(const std::atomic<uint64_t>& frontier, const Config& cfg, SSL_CTX* tls)
-    : node_id_(cfg.node_id), password_(cfg.password), tls_(tls), frontier_(frontier) {
+Replicator::Replicator(const std::atomic<uint64_t>& frontier, std::atomic<uint64_t>& needed, const Config& cfg,
+                       SSL_CTX* tls)
+    : node_id_(cfg.node_id), password_(cfg.password), tls_(tls), frontier_(frontier), needed_(needed),
+      needs_(cfg.peers.size()) {
     for (const auto& [host, port] : cfg.peers) {
         Peer peer;
         peer.host = host;
@@ -112,17 +117,17 @@ void Replicator::start() {
     if (peers_.empty()) return;
     printf("Replicare: nodul %u trimite catre %zu peer(i)\n", node_id_, peers_.size());
     running_ = true;
+    for (const Peer& peer : peers_) publish(peer); // toate pozitiile, inainte sa se miste vreuna
     for (Peer& peer : peers_) {
-        publish(peer);
         workers_.emplace_back([this, &peer] {
             long long delay = kTickMs;
             while (running_) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-                const uint64_t before = peer.offset;
+                const auto before = std::pair(peer.offset, peer.unsent.size());
                 if (ship(peer)) {
                     // PER-5: un batch tine o singura camera, deci restul pleaca imediat
                     // cat timp avanseaza; heartbeat-ul se numara doar la ritmul normal
-                    delay = peer.lag > 0 && peer.offset != before ? 0 : kTickMs;
+                    delay = peer.lag > 0 && std::pair(peer.offset, peer.unsent.size()) != before ? 0 : kTickMs;
                     if (delay) beat(peer);
                 } else {
                     delay = std::min(std::max(delay, kTickMs) * 2, kMaxBackoffMs); // backoff exponential
@@ -151,6 +156,13 @@ void Replicator::publish(const Peer& peer) {
         stddev = std::sqrt(var / peer.intervals.size());
     }
     publish_peer(peer.host + ":" + peer.port, mean, stddev, peer.last_beat_ms, peer.lag);
+
+    // un peer fara pozitie nu tine nimic: oricum primeste totul. Pozitiile doar cresc, deci un
+    // minim calculat in acelasi timp de alt thread poate fi doar prea mic
+    needs_[&peer - peers_.data()] = peer.file ? peer.file->number : UINT64_MAX;
+    uint64_t oldest = UINT64_MAX;
+    for (const auto& n : needs_) oldest = std::min(oldest, n.load());
+    needed_ = oldest;
 }
 
 void Replicator::save(const Peer& peer) {
@@ -163,7 +175,7 @@ void Replicator::save(const Peer& peer) {
     ::rename(tmp.c_str(), peer.state_file.c_str());
 }
 
-void Replicator::move_to(Peer& peer, const std::optional<AofFile> file) {
+void Replicator::move_to(Peer& peer, const AofFile file) {
     if (peer.log >= 0) ::close(peer.log);
     peer.log = -1;
     peer.file = file;
@@ -176,13 +188,87 @@ bool Replicator::open_log(Peer& peer) {
         peer.log = ::open(peer.file->path().c_str(), O_RDONLY | O_CLOEXEC);
         if (peer.log >= 0 || errno != ENOENT) return peer.log >= 0;
     }
-    // fara pozitie, sau fisierul ei a fost inlocuit: merge-urile sunt idempotente
+    return resync(peer); // fara pozitie, sau fisierul ei a fost sters
+}
+
+// Merge-urile sunt idempotente, deci ce are deja peer-ul se poate trimite inca o data.
+bool Replicator::resync(Peer& peer) {
     std::vector<AofFile> live, stale;
     std::string error;
     if (!list_aof(&live, &stale, &error) || live.empty()) return false;
+    const int log = ::open(live.front().path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (log < 0) return false;
+    if (peer.file) {
+        fprintf(stderr, "Replicare: %s:%s a ramas in urma jurnalului pastrat (SOMNIUM_REPL_BACKLOG_BYTES); retrimit "
+                "totul. Stergerile deja uitate nu mai ajung la el: daca a lipsit mult, trebuie golit\n",
+                peer.host.c_str(), peer.port.c_str());
+    }
     move_to(peer, live.front());
-    peer.log = ::open(peer.file->path().c_str(), O_RDONLY | O_CLOEXEC);
-    return peer.log >= 0;
+    peer.log = log;
+    publish(peer); // de aici jurnalul e fixat; abia apoi snapshot-urile
+    peer.sent.clear();
+    peer.unsent.clear();
+    for (const auto& [name, covered] : SnapshotManager::list()) peer.unsent.push_back(name);
+    return true;
+}
+
+// ponytail: snapshot-ul intreg in RAM, recitit la fiecare ROOM refuzat (peer-ul are 3 camere
+// active); citire in flux daca o camera mare conteaza
+bool Replicator::ship_room(Peer& peer) {
+    const std::string name = peer.unsent.back();
+    PoolAllocator<Record, 1024> pool;
+    LogPosition covered;
+    bool alive = true, accepted = true, whole = false;
+    // generatia cold numita de snapshot poate fi stearsa inainte sa o deschidem: atunci exista
+    // deja un snapshot mai nou, deci camera se citeste inca o data
+    for (int attempt = 0; attempt < 2 && alive && accepted && !whole; ++attempt) {
+        Room room(name);
+        uint64_t watermark = 0;
+        const SnapshotManager::Wake wake = SnapshotManager::wakeup_room(room, pool, &watermark);
+        std::string out;
+        size_t expected = 0;
+        const auto flush = [&] {
+            size_t acked = 0;
+            if (alive && accepted && expected > 0) {
+                alive = deliver_to(peer, name, out, expected, &acked);
+                accepted = acked == expected;
+            }
+            out.clear();
+            expected = 0;
+        };
+        const auto send = [&](const std::vector<std::string>& command) {
+            out += encode(command);
+            ++expected;
+            if (out.size() >= kMaxBatchBytes) flush();
+        };
+        const auto emit = [&](const std::string& key, const Record& r) {
+            if (!alive || !accepted || r.node_id != node_id_) return;
+            send({"CRDTMERGE", key, r.value, std::to_string(r.timestamp_ms), std::to_string(r.node_id),
+                  std::to_string(r.expire_at)});
+        };
+        for (const auto& [key, r] : room.keys) emit(key, *r);
+        whole = wake != SnapshotManager::Wake::Unreadable && EvictionManager::for_each(room, emit);
+        for (const auto& [key, v] : room.tombstones) {
+            if (v.node == node_id_) send({"CRDTDEL", key, std::to_string(v.ts), std::to_string(v.node)});
+        }
+        flush();
+        for (const auto& [key, r] : room.keys) pool.destroy(r);
+        covered = room.logged;
+    }
+    if (!alive) {
+        disconnect(peer);
+        return false;
+    }
+    peer.unsent.pop_back();
+    if (!accepted) { // ex. ROOMS FULL: celelalte camere isi incearca si ele randul
+        peer.unsent.insert(peer.unsent.begin(), name);
+        return true;
+    }
+    // D4: o camera ilizibila nu le opreste pe celelalte; din ea pleaca doar ce e in jurnal
+    if (whole) peer.sent[name] = covered;
+    else fprintf(stderr, "Replicare: snapshot-ul camerei '%s' nu poate fi citit; trimit doar jurnalul ei\n", name.c_str());
+    if (peer.unsent.empty()) save(peer);
+    return true;
 }
 
 bool Replicator::ship(Peer& peer) {
@@ -193,14 +279,18 @@ bool Replicator::ship(Peer& peer) {
     bool last = false; // fisierul curent e cel in care se scrie acum
     for (;;) {
         if (!open_log(peer)) return false;
-        // disparitia se verifica inaintea urmatorului, iar urmatorul inaintea marimii:
-        // un segment e definitiv din clipa in care exista urmatorul
-        const bool gone = ::stat(peer.file->path().c_str(), &sb) != 0;
+        // urmatorul se verifica inaintea marimii: un segment e definitiv din clipa in care exista
+        // urmatorul. Stergerile merg de la cel mai vechi, deci daca fisierul curent inca exista,
+        // lipsa urmatorului inseamna capatul jurnalului
         const AofFile next{peer.file->number + 1};
         last = ::stat(next.path().c_str(), &sb) != 0;
-        if (last && gone) { // doua rescrieri cat peer-ul era in urma
-            move_to(peer, std::nullopt);
-            continue;
+        if (last && ::stat(peer.file->path().c_str(), &sb) != 0) {
+            // o rotatie si o stergere exact intre cele doua verificari, sau urmatorul e sters si el
+            last = false;
+            if (::stat(next.path().c_str(), &sb) != 0) {
+                if (!resync(peer)) return false;
+                continue;
+            }
         }
         if (::fstat(peer.log, &sb) != 0) return false;
         size = static_cast<uint64_t>(sb.st_size);
@@ -223,6 +313,8 @@ bool Replicator::ship(Peer& peer) {
         if (peer.fd < 0) return false;
     }
 
+    if (!peer.unsent.empty()) return ship_room(peer);
+
     std::string buf(std::min(size - peer.offset, kMaxBatchBytes), '\0');
     bool read_ok = fsutil::pread_all(peer.log, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
 
@@ -244,8 +336,15 @@ bool Replicator::ship(Peer& peer) {
             // inregistrarile venite de la alti noduri doar avanseaza offsetul
             const size_t n = t.size();
             uint64_t node = 0;
-            const bool own = n >= 7 && t[n - 4] == "SOMNIUM-META" && fsutil::parse_u64(t[n - 1], &node) &&
+            bool own = n >= 7 && t[n - 4] == "SOMNIUM-META" && fsutil::parse_u64(t[n - 1], &node) &&
                              node == node_id_;
+            // PER-9: trimisa deja din snapshot. DEL-urile pleaca oricum: tombstone-ul lor poate sa fi
+            // fost uitat inainte de snapshot (baza tine doar tombstone-urile inca existente)
+            if (const auto it = own ? peer.sent.find(t[0]) : peer.sent.end(); it != peer.sent.end()) {
+                const bool base = peer.file->base;
+                const LogPosition at = base ? AOFManager::kInBase : LogPosition{peer.file->number, peer.offset + end};
+                own = at > it->second || (!base && (t[1] == "DEL" || t[1] == "CRDTDEL"));
+            }
             // PER-5: alta camera incepe batch-ul urmator, ca ROOM-ul ei sa fie confirmat inaintea scrierilor
             if (own && !room.empty() && t[0] != room) break;
             pos = end;
@@ -289,16 +388,9 @@ bool Replicator::ship(Peer& peer) {
         save(peer);
     }
 
-    // PER-5: scrierile pleaca abia dupa +OK la ROOM. Intr-un singur pipeline, un ROOM
-    // refuzat (ex. ROOMS FULL la peer) le lasa sa cada in camera selectata inainte
     size_t acked = 0;
     bool alive = true;
-    if (expected > 0 && room != peer.room) {
-        size_t ok = 0;
-        alive = deliver(peer, encode({"ROOM", room}), 1, &ok);
-        peer.room = alive && ok == 1 ? room : "";
-    }
-    if (alive && expected > 0 && peer.room == room) alive = deliver(peer, out, expected, &acked);
+    if (expected > 0) alive = deliver_to(peer, room, out, expected, &acked);
 
     // la capatul jurnalului, frontiera (tine loc si de heartbeat), dar doar cu tot batch-ul
     // confirmat: ea promite ca scrierile de sub ea au ajuns, iar peer-ul ar respinge
@@ -346,6 +438,20 @@ bool Replicator::authenticate(Peer& peer) {
     if (deliver(peer, encode({"AUTH", password_}), 1, &acked) && acked == 1) return true;
     fprintf(stderr, "Replicare: %s:%s a refuzat autentificarea\n", peer.host.c_str(), peer.port.c_str());
     return false;
+}
+
+// PER-5: scrierile pleaca abia dupa +OK la ROOM. Intr-un singur pipeline, un ROOM
+// refuzat (ex. ROOMS FULL la peer) le lasa sa cada in camera selectata inainte
+bool Replicator::deliver_to(Peer& peer, const std::string& room, const std::string& out, const size_t expected,
+                            size_t* acked) {
+    *acked = 0;
+    if (room != peer.room) {
+        size_t ok = 0;
+        const bool alive = deliver(peer, encode({"ROOM", room}), 1, &ok);
+        peer.room = alive && ok == 1 ? room : "";
+        if (!alive) return false;
+    }
+    return peer.room != room || deliver(peer, out, expected, acked);
 }
 
 bool Replicator::deliver(Peer& peer, const std::string& out, const size_t expected, size_t* acked) {

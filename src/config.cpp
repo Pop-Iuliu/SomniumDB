@@ -101,6 +101,9 @@ std::optional<Config> load_config() {
     if (const char* v = getenv("SOMNIUM_AOF_REWRITE_MIN_BYTES"); v && !fsutil::parse_u64(v, &cfg.aof_rewrite_min_bytes)) {
         invalid("SOMNIUM_AOF_REWRITE_MIN_BYTES", v);
     }
+    if (const char* v = getenv("SOMNIUM_REPL_BACKLOG_BYTES"); v && !fsutil::parse_u64(v, &cfg.repl_backlog_bytes)) {
+        invalid("SOMNIUM_REPL_BACKLOG_BYTES", v);
+    }
     if (const char* v = getenv("SOMNIUM_AOF_SYNC_INTERVAL_MS"); v && !fsutil::parse_i64(v, &cfg.aof_sync_interval_ms)) {
         invalid("SOMNIUM_AOF_SYNC_INTERVAL_MS", v, " (folosesc 1000)");
     }

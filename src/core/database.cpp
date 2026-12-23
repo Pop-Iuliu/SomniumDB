@@ -84,6 +84,7 @@ std::string Database::execute(const int client_fd, const std::vector<std::string
     // aici nu e prins niciun lock: rescrierea ia singura registrul si camerele
     finish_background_rewrite();
     if (rewrite_child_ == 0 && aof.rewrite_due()) start_background_rewrite();
+    aof.release_segments();
 
     const std::string current_room = get_client_room(client_fd);
     std::string command = args[0];
