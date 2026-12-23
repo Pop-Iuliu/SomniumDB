@@ -1,6 +1,7 @@
 """Utilitare comune pentru suitele de teste SomniumDB (stdlib only)."""
 
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -153,12 +154,34 @@ class Server:
         shutil.rmtree(self.workdir, ignore_errors=True)
 
 
+# headerul unui segment (PER-6); dupa el vine ceasul HLC de la creare
+AOF_V4 = b"*3\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n4\r\n"
+
+
+def aof_paths(workdir):
+    """Fisierele jurnalului in ordinea redarii; ultimul e cel in care se scrie."""
+    found = []
+    for name in os.listdir(workdir):
+        m = re.fullmatch(r"appendonly(?:\.(\d+)(\.base)?)?\.aof", name)
+        if m:
+            found.append((int(m[1] or 0), bool(m[2]), os.path.join(workdir, name)))
+    return [path for _, _, path in sorted(found)]
+
+
+def read_aof(workdir):
+    data = b""
+    for path in aof_paths(workdir):
+        with open(path, "rb") as f:
+            data += f.read()
+    return data
+
+
 def resp_cmd(*args):
-    raw = b"*" + str(len(args)).encode() + b"\r\n"
+    raw = [b"*%d\r\n" % len(args)]
     for a in args:
         a = a if isinstance(a, bytes) else str(a).encode()
-        raw += b"$" + str(len(a)).encode() + b"\r\n" + a + b"\r\n"
-    return raw
+        raw.append(b"$%d\r\n%b\r\n" % (len(a), a))
+    return b"".join(raw)  # nu +=: patratic pentru un MSET cu un milion de argumente
 
 
 def recv_until(s, want_crlf, want_bytes=0, timeout=10.0):

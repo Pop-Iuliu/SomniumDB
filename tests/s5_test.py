@@ -1,8 +1,8 @@
 """S5 "calcaneoscaphoid": contracte de persistenta.
 
-Verifica: formatul AOF v3 (header + meta mutatie), redarea exacta a cozii
+Verifica: formatul AOF (header + meta mutatie), redarea exacta a cozii
 complete la trunchiere pe fiecare byte al ultimei comenzi, migrarea explicita
-v1/v2 -> v3, camera numita literal "SET", ordinea CRDT pastrata la restart,
+v1/v2 -> v4, camera numita literal "SET", ordinea CRDT pastrata la restart,
 injctii de esec la snapshot (scriere/rename/coruptie) si politica de
 durabilitate.
 """
@@ -11,7 +11,7 @@ import os
 import struct
 import time
 
-from common import Client, Server, report, run_with_retry
+from common import AOF_V4, Client, Server, read_aof, report, run_with_retry
 
 
 def bulk(b: bytes) -> bytes:
@@ -25,14 +25,6 @@ def v3_record(room: bytes, args: list, expire=b"0", ts=b"0", node=b"1") -> bytes
 
 
 AOF_HDR = b"*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n"
-
-
-def read_aof(workdir):
-    p = os.path.join(workdir, "appendonly.aof")
-    if not os.path.exists(p):
-        return None
-    with open(p, "rb") as f:
-        return f.read()
 
 
 def find_file(workdir, prefix):
@@ -75,7 +67,7 @@ def main():
             c.close()
 
             aof = read_aof(srv.workdir)
-            check("AOF incepe cu headerul v3", aof is not None and aof.startswith(AOF_HDR), aof[:40] if aof else None)
+            check("AOF incepe cu headerul v4", aof.startswith(AOF_V4), aof[:40])
 
             srv.restart()
             c = Client(srv)
@@ -163,7 +155,7 @@ def main():
     run_with_retry(sec3, fails)
 
     # ------------------------------------------------------------------
-    # 4. Migrarea legacy v1 (comenzi fara camera) catre v3
+    # 4. Migrarea legacy v1 (comenzi fara camera) catre v4
     # ------------------------------------------------------------------
     def sec4(check):
         srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
@@ -178,7 +170,7 @@ def main():
             check("v1: a sters", c.cmd("GET", "a")[0] == "nil")
             check("v1: b redat", c.cmd("GET", "b") == ("bulk", b"2"))
             aof = read_aof(srv.workdir)
-            check("v1 migrat: headerul v3 prezent", aof is not None and aof.startswith(AOF_HDR), aof[:40] if aof else None)
+            check("v1 migrat: headerul v4 prezent", aof.startswith(AOF_V4), aof[:40])
             check("v1 migrat: fara .tmp ramas", not os.path.exists(os.path.join(srv.workdir, "appendonly.aof.tmp")))
             c.close()
             srv.restart()
@@ -189,7 +181,7 @@ def main():
             srv.cleanup()
 
     # ------------------------------------------------------------------
-    # 5. Migrarea legacy v2 (camera + comanda, fara meta) catre v3
+    # 5. Migrarea legacy v2 (camera + comanda, fara meta) catre v4
     # ------------------------------------------------------------------
     def sec5(check):
         srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
@@ -206,7 +198,7 @@ def main():
             c.cmd("ROOM", "gamma")
             check("v2: gk in gamma", c.cmd("GET", "gk") == ("bulk", b"gv"))
             aof = read_aof(srv.workdir)
-            check("v2 migrat: headerul v3 prezent", aof is not None and aof.startswith(AOF_HDR))
+            check("v2 migrat: headerul v4 prezent", aof.startswith(AOF_V4), aof[:40])
             c.close()
             srv.restart()
             c = Client(srv)

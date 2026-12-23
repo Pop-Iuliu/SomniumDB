@@ -139,7 +139,7 @@ def sec3_file_modes(check):
         check("SEC-3: ROOM.HIBERNATE", c.cmd("ROOM.HIBERNATE", "r")[0] == "ok")
         check("SEC-3: COMPACT", c.cmd("COMPACT")[0] != "err")
         c.close()
-        for name in ("appendonly.aof", "room_r.bin", "cold.bin"):
+        for name in ("appendonly.1.aof", "room_r.bin", "cold.bin"):
             path = os.path.join(srv.workdir, name)
             mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else None
             check(f"SEC-3: {name} are modul 0600", mode == 0o600, oct(mode) if mode else "lipseste")

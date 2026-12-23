@@ -109,17 +109,16 @@ private:
     void replay_record(const AofRecord& rec);
     void apply_record(const AofRecord& rec, const std::string& command, Room& room); // room_mutex prins
 
-    // AOF rescris ca stare curenta, sincron (migrarea v1/v2 -> v3 la pornire)
+    // AOF rescris ca stare curenta, sincron (migrarea v1/v2 la pornire)
     bool rewrite_aof();
-    // rescrierea in fundal (S14): fork + instantaneu copy-on-write in copil,
-    // apoi coada AOF-ului vechi de la fork; raspunsul RESP al comenzii
+    // rescrierea in fundal (S14): segment nou, apoi fork + instantaneu copy-on-write
+    // in copil, care devine baza; raspunsul RESP al comenzii
     std::string start_background_rewrite();
     void finish_background_rewrite(); // la inceputul fiecarei comenzi
     // starea curenta ca inregistrari AOF; lock = false in copilul fork-ului
     bool dump_state(const std::function<bool(const AofRecord&)>& write, bool lock);
     void discard_active_snapshots();
     std::atomic<pid_t> rewrite_child_{0}; // copilul care scrie instantaneul, 0 = niciunul
-    uint64_t rewrite_from_ = 0; // offsetul AOF-ului curent la fork
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.

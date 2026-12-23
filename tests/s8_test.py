@@ -10,14 +10,13 @@ in uz; rescrierea automata tine fisierul mic.
 import os
 import time
 
-from common import Client, Server, report, resp_cmd, run_with_retry
+from common import AOF_V4, Client, Server, read_aof, report, resp_cmd, run_with_retry
 
 ENV = {"SOMNIUM_NO_METRICS": "1"}
 
 
 def aof(srv):
-    with open(os.path.join(srv.workdir, "appendonly.aof"), "rb") as f:
-        return f.read()
+    return read_aof(srv.workdir)
 
 
 def records(srv):
@@ -50,7 +49,7 @@ def sec_rewrite_and_restart(check):
 
         check("REWRITEAOF", c.cmd("REWRITEAOF")[0] == "ok" and wait_rewrite(c))
         check("o inregistrare per cheie vie (fara cea expirata)", records(srv) == 102, (before, records(srv)))
-        check("headerul v3 pastrat", aof(srv).startswith(b"*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n"))
+        check("baza are headerul v4", aof(srv).startswith(AOF_V4))
         check("fara fisier temporar ramas", not os.path.exists(os.path.join(srv.workdir, "appendonly.aof.tmp")))
         c.cmd("SET", "after", "rewrite")  # appendurile continua in fisierul nou
         c.close()

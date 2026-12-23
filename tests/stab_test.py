@@ -38,7 +38,7 @@ def sec_torn_aof(check):
         srv.start()
         c = Client(srv)
         c.cmd("SET", "before", "1")
-        limit_file_size(srv, size(srv, "appendonly.aof") + 40000)
+        limit_file_size(srv, size(srv, "appendonly.1.aof") + 40000)
         c.cmd("SET", "big", b"x" * 100000)  # ajunge partial in AOF si esueaza
         check("disc plin: SAVE raporteaza eroarea", c.cmd("SAVE")[0] == "err")
         limit_file_size(srv, UNLIMITED)  # spatiul revine
@@ -67,7 +67,7 @@ def sec_refused_writes(check):
         srv.start()
         c = Client(srv)
         c.cmd("SET", "k", "old")
-        limit_file_size(srv, size(srv, "appendonly.aof") + 40000)
+        limit_file_size(srv, size(srv, "appendonly.1.aof") + 40000)
         c.cmd("SET", "big", b"x" * 100000)  # lotul in zbor la umplerea discului: ramane de scris
         now = str(int(time.time() * 1000))
         writes = [("SET", "k", "new"), ("DEL", "k"), ("MSET", "k", "m", "n", "1"), ("EXPIRE", "k", "100"),
@@ -105,19 +105,20 @@ def sec_refused_writes(check):
 
 
 def sec_aof_open_failure(check):
-    # AOF-ul nu se poate deschide (aici: read-only la pornire). Fara lot ramas, scrierile
-    # treceau de poarta, primeau +OK si se pierdeau; acum deschiderea se reincearca
+    # segmentul nou nu se poate crea (aici: director read-only la pornire). Fara lot ramas,
+    # scrierile treceau de poarta, primeau +OK si se pierdeau; acum crearea se reincearca
     srv = Server(env_extra=ENV, keep_dir_on_retry=True)
-    aof = os.path.join(srv.workdir, "appendonly.aof")
     try:
-        open(aof, "wb").close()
-        os.chmod(aof, 0o400)
+        srv.start()  # logul exista inainte ca directorul sa devina read-only
+        srv.stop()
+        srv.wait_port_free()
+        os.chmod(srv.workdir, 0o500)
         srv.start()
         c = Client(srv)
         reply = c.cmd("SET", "k", "lost")
         check("AOF inaccesibil: scrierea refuzata cu -MISCONF", reply[0] == "err" and reply[1].startswith("MISCONF"), reply)
         check("AOF inaccesibil: RAM-ul neschimbat", c.cmd("EXISTS", "k") == ("int", 0))
-        os.chmod(aof, 0o600)
+        os.chmod(srv.workdir, 0o700)
         check("AOF accesibil: scrierile sunt acceptate", c.cmd("SET", "k", "kept") == ("ok", "OK"))
         c.close()
 
@@ -125,9 +126,8 @@ def sec_aof_open_failure(check):
         c = Client(srv)
         check("restart: scrierea acceptata supravietuieste", c.cmd("GET", "k") == ("bulk", b"kept"))
         c.close()
-        log = open(os.path.join(srv.workdir, "server.0.log"), "rb").read()
-        check("restart: AOF cu header v3, fara format ghicit", b"format: v3" in log, log[-400:])
     finally:
+        os.chmod(srv.workdir, 0o700)
         srv.cleanup()
 
 
@@ -146,7 +146,7 @@ def sec_torn_cold(check):
             for k in keys:
                 c.cmd("GET", k)
         cold = size(srv, "cold.bin")
-        check("pregatire: cold.bin mai mare decat AOF-ul", cold > size(srv, "appendonly.aof") + 40000)
+        check("pregatire: cold.bin mai mare decat AOF-ul", cold > size(srv, "appendonly.1.aof") + 40000)
         limit_file_size(srv, cold + 20000)  # urmatoarea evictare ajunge partial in cold.bin
         for k in keys[:3]:
             c.cmd("GET", k)
@@ -332,8 +332,7 @@ def sec_incremental_expiry(check):
 
 
 def sec_replication_misaligned_offset(check):
-    # offsetul salvat cu acelasi inode dar in mijlocul unei inregistrari: ce lasa doua
-    # rescrieri AOF pe ext4 (inode-ul eliberat e refolosit) cat timp peer-ul e oprit
+    # offsetul salvat cade in mijlocul unei inregistrari: fisier de stare sau jurnal schimbat din afara
     peer = lambda node, port, other: Server(port=port, keep_dir_on_retry=True, env_extra={
         **ENV, "SOMNIUM_NODE_ID": str(node), "SOMNIUM_PEERS": f"127.0.0.1:{other}"})
     a, b = peer(1, 6391, 6392), peer(2, 6392, 6391)
@@ -345,9 +344,8 @@ def sec_replication_misaligned_offset(check):
         check("pregatire: k1 se replica", wait_until(lambda: cb.cmd("GET", "k1") == ("bulk", b"v1")))
         ca.close()
         a.stop()
-        inode = os.stat(os.path.join(a.workdir, "appendonly.aof")).st_ino
         with open(os.path.join(a.workdir, "replication_127.0.0.1_6392.offset"), "w") as f:
-            f.write(f"{inode} 7\n")  # in mijlocul headerului
+            f.write("appendonly.1.aof 7\n")  # in mijlocul headerului
         a.wait_port_free()
         a.start()
         ca = Client(a)

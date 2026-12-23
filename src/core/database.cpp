@@ -31,23 +31,24 @@ Database::Database(const Config& cfg)
     // 1) redare istoric (snapshot-urile se incarca sub prima mutatie a fiecarei camere,
     //    apoi mutatiile AOF se aplica peste ele: un snapshot vechi nu poate
     //    suprascrie starea mai noua redata din AOF)
-    aof.recover([this](const AofRecord& rec) {
+    clock_.observe(aof.recover([this](const AofRecord& rec) {
         this->replay_record(rec);
-    });
+    }));
 
-    // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte ajung in v3
-    //    Esecul opreste pornirea: AOF-ul vechi nu poate primi inregistrari v3 in coada
+    // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte se rescriu ca baza.
+    //    Esecul opreste pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata
     if (aof.needs_rewrite() && !rewrite_aof()) {
         fprintf(stderr, "AOF: rescrierea de la pornire a esuat; pornirea e refuzata, fisierul ramane neatins\n");
         fflush(stdout);
         _exit(1);
     }
 
-    // 3) abia acum deschidem append-ul; fisier nou primeste header v3
-    if (!aof.open_file()) {
+    // 3) abia acum deschidem append-ul, intr-un segment nou (daca nu l-a deschis rescrierea)
+    const uint64_t clock = clock_.next(get_current_time_ms(), 0);
+    if (!aof.open_file(clock)) {
         fprintf(stderr, "AOF: deschiderea a esuat; scrierile sunt refuzate pana cand reuseste\n");
     }
-    frontier_ = clock_.next(get_current_time_ms(), 0); // tot istoricul redat e deja in AOF
+    frontier_ = clock; // tot istoricul redat e deja in AOF
 }
 
 Database::~Database() = default;

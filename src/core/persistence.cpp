@@ -10,13 +10,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-// AOF-ul rescris ca stare curenta (si migrarea v1/v2 -> v3, aceeasi operatie):
+// AOF-ul rescris ca stare curenta (si migrarea v1/v2, aceeasi operatie):
 // camerele active din RAM, cele adormite din snapshot (citit intr-o camera
 // temporara, fara trezire si fara buget) si cheile din cold storage. Cheile
 // expirate nu se scriu. Temporar -> fsync -> rename: un esec lasa AOF-ul vechi.
 // ponytail: sincron pe thread-ul de comenzi; rescriere in fundal cand pauza se masoara
 bool Database::rewrite_aof() {
-    if (!aof.start_rewrite()) return false;
+    if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return false;
     discard_active_snapshots();
     if (!dump_state([this](const AofRecord& rec) { return aof.append_rewrite(rec); }, true)) {
         aof.abort_rewrite();
@@ -78,9 +78,9 @@ bool Database::dump_state(const std::function<bool(const AofRecord&)>& write, co
 
 std::string Database::start_background_rewrite() {
     if (rewrite_child_ > 0) return "-ERR AOF rewrite already in progress\r\n";
-    if (!aof.start_rewrite()) return "-ERR AOF rewrite failed, previous AOF kept\r\n";
+    // ce se scrie dupa fork ajunge in segmentul nou, deci peste instantaneu la redare
+    if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return "-ERR AOF rewrite failed, previous AOF kept\r\n";
     discard_active_snapshots();
-    rewrite_from_ = aof.size();
 
     pid_t pid;
     {
@@ -125,10 +125,10 @@ void Database::finish_background_rewrite() {
     if (done == 0) return;
     rewrite_child_ = 0;
 
-    // instantaneul + coada AOF-ului vechi de la fork: inregistrarile poarta starea
-    // rezultata, deci se redau exact la starea curenta, oricand a citit copilul
+    // baza + segmentul deschis inainte de fork: inregistrarile poarta starea rezultata,
+    // deci se redau exact la starea curenta, oricand a citit copilul
     const bool child_ok = done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (child_ok && aof.append_tail(rewrite_from_) && aof.commit_rewrite()) return;
+    if (child_ok && aof.commit_rewrite()) return;
     aof.abort_rewrite();
     printf("AOF: rescrierea in fundal a esuat; fisierul vechi ramane in uz\n");
 }

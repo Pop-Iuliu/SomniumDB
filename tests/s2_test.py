@@ -9,13 +9,13 @@ sa castige viata in plus (ceas controlabil: SOMNIUM_CLOCK_OFFSET_MS).
 import os
 import time
 
-from common import Client, Server, report, run_with_retry
+from common import aof_paths, Client, Server, report, run_with_retry
 
 ENV = {"SOMNIUM_NO_METRICS": "1"}
 
 
 def aof_size(srv):
-    return os.path.getsize(os.path.join(srv.workdir, "appendonly.aof"))
+    return os.path.getsize(aof_paths(srv.workdir)[-1])
 
 
 def sec_validation(check):

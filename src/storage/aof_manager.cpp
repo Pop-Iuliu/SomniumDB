@@ -1,4 +1,5 @@
 #include "aof_manager.h"
+#include "aof_files.h"
 #include "fs_util.h"
 #include "../core/resp.h"
 #include "../server/metrics.h"
@@ -15,11 +16,9 @@
 #include <sys/stat.h>
 
 namespace {
-    constexpr char kAofPath[] = "appendonly.aof";
-    constexpr char kAofHeader[] = "*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n";
+    constexpr char kRewritePath[] = "appendonly.aof.tmp";
     constexpr char kMagicToken[] = "SOMNIUM-AOF";
     constexpr char kMetaToken[] = "SOMNIUM-META";
-    constexpr int kAofVersion = 3;
     constexpr size_t kFlushBytes = 1 << 16; // peste atat, append() scrie singur
 
     // comenzi de scriere: doar ele apar in AOF (in ambele formate vechi)
@@ -27,11 +26,18 @@ namespace {
         return c == "SET" || c == "DEL" || c == "CRDTMERGE";
     }
 
-    enum class Fmt { Undetected, V3, V2, V1 };
+    // v4: clock e versiunea HLC de la creare, ca versiunile noi sa ramana peste istoricul sters
+    std::string encode_header(const uint64_t clock) {
+        const std::string c = std::to_string(clock);
+        return "*3\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n4\r\n$" + std::to_string(c.size()) + "\r\n" + c + "\r\n";
+    }
+
+    // Tagged: v3 si v4, aceleasi inregistrari
+    enum class Fmt { Undetected, Tagged, V2, V1 };
 
     // din tokens in structura de mutatie, in functie de format
     bool build_record(const Fmt fmt, const std::vector<std::string>& tokens, AofRecord* rec) {
-        if (fmt == Fmt::V3) {
+        if (fmt == Fmt::Tagged) {
             // [room, CMD, args..., META, expire, ts, node]
             if (tokens.size() < 5) return false;
             const size_t n = tokens.size();
@@ -74,8 +80,8 @@ AOFManager::AOFManager(const Config& cfg)
 }
 
 void AOFManager::publish_sizes() const {
-    global_metrics.aof_bytes.store(size_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    global_metrics.aof_base_bytes.store(base_size_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    global_metrics.aof_bytes.store(total_bytes(), std::memory_order_relaxed);
+    global_metrics.aof_base_bytes.store(base_size_, std::memory_order_relaxed);
 }
 
 AOFManager::~AOFManager() {
@@ -92,7 +98,7 @@ AOFManager::~AOFManager() {
     if (rewrite_fd_ >= 0) {
         ::close(rewrite_fd_);
         rewrite_fd_ = -1;
-        ::unlink("appendonly.aof.tmp");
+        ::unlink(kRewritePath);
     }
 }
 
@@ -269,72 +275,91 @@ void AOFManager::sync_worker() {
 void AOFManager::report_locked(const char* what) {
     if (failure_logged_) return;
     failure_logged_ = true;
-    fprintf(stderr, "AOF: %s: %s (scrierile sunt refuzate pana cand reuseste)\n", what, strerror(errno));
+    fprintf(stderr, "AOF: %s: %s\n", what, strerror(errno));
 }
 
-// Deschide appendonly.aof. Un fisier gol primeste headerul v3, ca deschiderile viitoare
-// (si o redeschidere dupa o eroare) sa nu mai ghiceasca nimic din continut.
-bool AOFManager::open_locked() {
-    fd_ = ::open(kAofPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd_ < 0) {
-        healthy_ = false;
-        report_locked("nu pot deschide appendonly.aof");
-        return false;
-    }
-    bump_generation_locked();
+// Creeaza segmentul urmator si trece pe el. Cel vechi devine definitiv: intreg si pe disc
+// inainte sa existe urmatorul, altfel dupa o pana de curent ar lipsi inregistrari din
+// mijlocul istoriei. Un esec lasa segmentul vechi in uz.
+bool AOFManager::next_segment_locked(const uint64_t clock) {
+    if (opened_ && fd_ < 0 && !open_locked()) return false; // taie si o inregistrare rupta
+    const int old = ::open(AofFile{segment_}.path().c_str(), O_RDONLY);
+    // doar un director nou nu are nimic inainte de segmentul 1
+    const bool durable = old >= 0 ? fsutil::sync_fd(old) : errno == ENOENT && segment_ == 0;
+    if (!durable) report_locked("segmentul vechi nu poate fi sincronizat");
+    if (old >= 0) ::close(old);
+    if (!durable) return false;
 
-    // PER-4: dimensiunea reala, si la o redeschidere (pornire cu AOF-ul nescriibil, scriere
-    // esuata): o valoare veche muta coada copiata de rescriere in mijlocul istoricului.
-    // Ca Redis, dimensiunea de la deschidere e baza pentru rescrierea automata.
-    struct stat sb{};
-    if (::fstat(fd_, &sb) != 0) {
-        healthy_ = false;
-        report_locked("fstat esuat pe appendonly.aof");
-        ::close(fd_);
-        fd_ = -1;
-        return false;
-    }
-    size_ = static_cast<uint64_t>(sb.st_size);
-    base_size_ = size_.load();
-    publish_sizes();
-    if (sb.st_size != 0) return true;
-    size_ = sizeof(kAofHeader) - 1;
-    if (!fsutil::write_all(fd_, kAofHeader, sizeof(kAofHeader) - 1) || !sync_locked(fd_)) {
-        healthy_ = false;
-        report_locked("nu pot scrie headerul v3");
-        if (::ftruncate(fd_, 0) != 0) { // un header partial ar face fisierul ilizibil la replay
-            fprintf(stderr, "AOF: headerul partial nu poate fi sters: %s\n", strerror(errno));
+    // O_TRUNC: numarul e peste toate cele existente, deci doar o creare esuata l-a putut lasa
+    const std::string path = AofFile{segment_ + 1}.path();
+    const std::string header = encode_header(clock);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0 || !fsutil::write_all(fd, header.data(), header.size()) || !fsutil::sync_fd(fd)) {
+        report_locked("nu pot crea segmentul urmator");
+        if (fd >= 0) {
+            ::close(fd);
+            ::unlink(path.c_str());
         }
-        ::close(fd_);
-        fd_ = -1;
-        size_ = 0;
         return false;
     }
     fsutil::sync_dir();
+
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = fd;
+    ++segment_;
+    opened_ = true;
+    closed_bytes_ += size_;
+    size_ = header.size();
+    synced_ = header.size();
+    last_sync_epoch_ms_ = now_ms();
+    // o sincronizare in zbor pe segmentul vechi nu il marcheaza pe cel nou
+    bump_generation_locked();
+    publish_sizes();
+    publish_sync_locked();
     return true;
 }
 
-bool AOFManager::open_file() {
+// Prima deschidere creeaza un segment nou; dupa o scriere esuata, il redeschide pe cel
+// curent si taie ce a ajuns partial in el (replay-ul s-ar opri acolo).
+bool AOFManager::open_locked() {
+    if (!opened_) return next_segment_locked(clock_);
+    // fara O_CREAT: un segment disparut nu se inlocuieste pe tacute cu unul gol
+    fd_ = ::open(AofFile{segment_}.path().c_str(), O_WRONLY | O_APPEND);
+    struct stat sb{};
+    if (fd_ < 0 || ::fstat(fd_, &sb) != 0 ||
+        (static_cast<uint64_t>(sb.st_size) > size_ && ::ftruncate(fd_, static_cast<off_t>(size_.load())) != 0)) {
+        report_locked("nu pot redeschide segmentul curent");
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+    size_ = std::min(size_.load(), static_cast<uint64_t>(sb.st_size));
+    synced_ = 0; // ce a scris fd-ul vechi poate sa nu fi ajuns pe disc
+    bump_generation_locked();
+    return true;
+}
+
+bool AOFManager::open_file(const uint64_t clock) {
     std::lock_guard lock(mutex_);
     if (fd_ >= 0) return true;
-    if (!open_locked()) return false;
-
-    // continutul deja pe disc e baza; coada pierduta la crash e contractul everysec
-    synced_ = size_.load(std::memory_order_relaxed);
-    publish_sync_locked();
+    clock_ = clock;
+    if (!open_locked()) {
+        healthy_ = false;
+        return false;
+    }
     if (sync_policy_ == SyncPolicy::Everysec) {
-        printf("AOF: format v3, politica durabilitate: everysec (thread dedicat, interval %lld ms)\n",
+        printf("AOF: format v4, politica durabilitate: everysec (thread dedicat, interval %lld ms)\n",
                sync_interval_ms_);
     } else {
-        printf("AOF: format v3, politica durabilitate: %s\n", policy_name());
+        printf("AOF: format v4, politica durabilitate: %s\n", policy_name());
     }
     return true;
 }
 
 bool AOFManager::append(const std::string& room_name, const std::vector<std::string>& args,
                         const long long expire_at, const uint64_t timestamp_ms, const uint32_t node_id) {
-    // pending_, replaying_ si torn_ sunt doar ale thread-ului de comenzi: fara mutex pana la flush
-    if (replaying_ || torn_) return false;
+    // pending_ si replaying_ sunt doar ale thread-ului de comenzi: fara mutex pana la flush
+    if (replaying_) return false;
     encode(pending_, room_name, args, expire_at, timestamp_ms, node_id);
     // un pipeline de mutatii mari nu aduna in RAM mai mult de atat
     return pending_.size() < kFlushBytes || flush();
@@ -344,7 +369,6 @@ bool AOFManager::flush() {
     retried_ = false;
     // fara fisier deschis, si un lot gol incearca deschiderea: writable() se bazeaza pe ea
     if (pending_.empty() && fd_ >= 0) return true;
-    if (torn_) return false; // nimic dupa o inregistrare rupta, pana la o rescriere
     const auto wait_t0 = std::chrono::steady_clock::now();
     std::lock_guard lock(mutex_);
     note_append_wait(wait_t0);
@@ -354,27 +378,19 @@ bool AOFManager::flush() {
     const bool sync_idle = fd_ < 0 || size_.load(std::memory_order_relaxed) <= synced_;
 
     if (fd_ < 0) {
-        if (!open_locked()) return false;
-        synced_ = 0; // ce a scris fd-ul vechi poate sa nu fi ajuns pe disc
+        if (!open_locked()) {
+            healthy_ = false;
+            return false;
+        }
         healthy_ = true;
     }
 
-    size_t written = 0;
     const size_t bytes = pending_.size();
-    if (!fsutil::write_all(fd_, pending_.data(), bytes, &written)) {
+    if (!fsutil::write_all(fd_, pending_.data(), bytes)) {
+        // o scriere partiala (ENOSPC, EFBIG) lasa o inregistrare rupta dupa size_: redeschiderea
+        // o taie inainte de orice scriere, iar la un crash recovery-ul o vede drept coada
         healthy_ = false;
         report_locked("scriere esuata");
-        // o scriere partiala (ENOSPC, EFBIG) lasa o inregistrare rupta: replay-ul ar lua tot
-        // ce se adauga dupa ea drept coada incompleta si ar trunchia-o. Taiem acum tot ce a
-        // scris acest flush (O_APPEND: a inceput la capatul fisierului, deci sunt ultimii
-        // `written` octeti)
-        struct stat sb{};
-        if (written > 0 &&
-            (::fstat(fd_, &sb) != 0 || ::ftruncate(fd_, sb.st_size - static_cast<off_t>(written)) != 0)) {
-            fprintf(stderr, "AOF: inregistrarea partiala nu poate fi taiata: %s (append oprit pana la "
-                            "o rescriere)\n", strerror(errno));
-            torn_ = true;
-        }
         ::close(fd_);
         fd_ = -1;
         bump_generation_locked();
@@ -411,141 +427,152 @@ bool AOFManager::flush() {
     return true;
 }
 
-void AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
-    // PER-4: un AOF care exista dar nu poate fi citit opreste pornirea, neatins: altfel
+uint64_t AOFManager::recover(const std::function<void(const AofRecord&)>& replay) {
+    // PER-4: un jurnal care exista dar nu poate fi citit opreste pornirea, neatins: altfel
     // serverul ar porni gol, iar prima rescriere ar inlocui istoricul
-    const auto refuse = [](const char* what) {
-        fprintf(stderr, "AOF: %s: %s; pornirea e refuzata, fisierul ramane neatins\n", what, strerror(errno));
+    const auto refuse = [](const std::string& what) {
+        fprintf(stderr, "AOF: %s; pornirea e refuzata, fisierele raman neatinse\n", what.c_str());
         fflush(stdout);
         _exit(1);
     };
-    struct stat sb{};
-    if (::stat(kAofPath, &sb) != 0) {
-        if (errno != ENOENT) refuse("stat esuat");
-        replaying_ = false;
-        return;
-    }
-    const int fd = ::open(kAofPath, O_RDONLY);
-    if (fd < 0) refuse("nu pot deschide appendonly.aof");
+    std::vector<AofFile> files, stale;
+    if (std::string error; !list_aof(&files, &stale, &error)) refuse(error);
 
-    // fisierul se pastreaza ca .corrupt abia cand rescrierea a reusit (commit_rewrite)
-    auto preserve_as_corrupt = [&](const char* reason) {
-        printf("AOF: fisier corupt (%s); starea redata pana aici se rescrie in v3\n", reason);
-        corrupt_ = true;
-        needs_rewrite_ = true;
-    };
-
-    auto truncate_tail = [&](const size_t valid_bytes) {
-        const int fd = ::open(kAofPath, O_WRONLY);
-        if (fd < 0) {
-            fprintf(stderr, "AOF: nu pot trunchia coada incompleta: %s\n", strerror(errno));
-            return;
-        }
-        if (::ftruncate(fd, static_cast<off_t>(valid_bytes)) != 0) {
-            fprintf(stderr, "AOF: trunchiere esuata: %s\n", strerror(errno));
-        } else {
-            fsutil::sync_fd(fd);
-            printf("AOF: coada incompleta (crash la scriere) trunchiata la offset %zu\n", valid_bytes);
-        }
-        ::close(fd);
-    };
-
-    Fmt fmt = Fmt::Undetected;
-    std::string buf;
-    size_t pos = 0;        // offset in buf (pos avanseaza cu fiecare inregistrare)
-    size_t compacted = 0;  // octeti deja consumati si dati la o parte din buf
+    uint64_t clock = 0;
     size_t replayed = 0;
 
-    // citire incrementală: completa bufferul din fisier; la nevoie compacta
-    // partea deja consumata ca bufferul sa nu creasca nelimitat
-    auto fill = [&]() -> bool {
-        if (pos > 0) {
-            buf.erase(0, pos);
-            compacted += pos;
-            pos = 0;
-        }
-        char chunk[1 << 16];
-        ssize_t got;
-        while ((got = ::read(fd, chunk, sizeof(chunk))) < 0 && errno == EINTR) {}
-        if (got < 0) refuse("citire esuata"); // nu e sfarsitul fisierului: nimic nu se trunchiaza
-        if (got == 0) return false;
-        buf.append(chunk, static_cast<size_t>(got));
-        return true;
+    // false = corupt: nimic de dupa nu se mai redate
+    const auto replay_file = [&](const AofFile& file, const bool newest) {
+        const std::string path = file.path();
+        const auto fail = [&](const char* what) { refuse(path + ": " + what + ": " + strerror(errno)); };
+        const auto corrupt = [&](const char* reason) {
+            printf("AOF: %s corupt (%s); starea redata pana aici se rescrie\n", path.c_str(), reason);
+            return false;
+        };
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) fail("nu poate fi deschis");
+
+        Fmt fmt = Fmt::Undetected;
+        std::string buf;
+        size_t pos = 0;        // offset in buf (pos avanseaza cu fiecare inregistrare)
+        size_t compacted = 0;  // octeti deja consumati si dati la o parte din buf
+
+        // citire incrementală: completa bufferul din fisier; la nevoie compacta
+        // partea deja consumata ca bufferul sa nu creasca nelimitat
+        const auto fill = [&]() -> bool {
+            if (pos > 0) {
+                buf.erase(0, pos);
+                compacted += pos;
+                pos = 0;
+            }
+            char chunk[1 << 16];
+            ssize_t got;
+            while ((got = ::read(fd, chunk, sizeof(chunk))) < 0 && errno == EINTR) {}
+            if (got < 0) fail("citire esuata"); // nu e sfarsitul fisierului: nimic nu se trunchiaza
+            if (got == 0) return false;
+            buf.append(chunk, static_cast<size_t>(got));
+            return true;
+        };
+
+        const auto replay_records = [&] {
+            while (true) {
+                std::vector<std::string> tokens;
+                size_t rec_end = 0;
+                resp::Status st;
+                while ((st = resp::parse(buf, pos, &rec_end, &tokens)) == resp::Status::NeedMore) {
+                    if (!fill()) break; // EOF, poate in mijlocul unei inregistrari
+                }
+                if (st == resp::Status::Malformed) return corrupt("inregistrare malformata");
+                if (st == resp::Status::NeedMore) {
+                    if (pos == buf.size()) {
+                        // un segment gol: headerul lui era coada incompleta, taiata la o pornire
+                        return !file.base || fmt != Fmt::Undetected || corrupt("baza fara header");
+                    }
+                    // doar ultimul segment era in scriere la crash: in rest, coada rupta e coruptie
+                    if (!newest) return corrupt("coada incompleta intr-un fisier inchis");
+                    if (::truncate(path.c_str(), static_cast<off_t>(compacted + pos)) != 0) {
+                        fail("coada incompleta nu poate fi trunchiata");
+                    }
+                    printf("AOF: coada incompleta (crash la scriere) trunchiata la offset %zu\n", compacted + pos);
+                    return true;
+                }
+                pos = rec_end;
+                if (tokens.empty()) return corrupt("inregistrare goala");
+
+                if (fmt == Fmt::Undetected) {
+                    if (tokens[0] == kMagicToken && (tokens.size() == 2 || !is_write_cmd(tokens[1]))) {
+                        uint64_t created = 0;
+                        const bool v3 = tokens.size() == 2 && tokens[1] == "3";
+                        const bool v4 = tokens.size() == 3 && tokens[1] == "4" && fsutil::parse_u64(tokens[2], &created);
+                        if (!v3 && !v4) return corrupt("header sau versiune necunoscuta");
+                        clock = std::max(clock, created);
+                        fmt = Fmt::Tagged;
+                        continue; // headerul se consuma, nu se redate
+                    }
+                    if (file.number != 0 || file.base) return corrupt("header lipsa");
+                    // fara header: formatele vechi. Distinctia v1/v2 se stabileste o
+                    // singura data, pe prima inregistrare (nu per comanda, ca inainte):
+                    // in v2, comanda e al doilea token; in v1, primul.
+                    fmt = tokens.size() >= 2 && is_write_cmd(tokens[1]) ? Fmt::V2 : Fmt::V1;
+                    printf("AOF: %s are formatul vechi %s; se rescrie\n", path.c_str(), fmt == Fmt::V2 ? "v2" : "v1");
+                    needs_rewrite_ = true;
+                }
+
+                AofRecord rec;
+                if (!build_record(fmt, tokens, &rec)) return corrupt("meta invalida sau lipsa");
+                replay(rec);
+                replayed++;
+            }
+        };
+        const bool ok = replay_records();
+        ::close(fd);
+        closed_bytes_ += compacted + pos;
+        return ok;
     };
 
-    while (true) {
-        std::vector<std::string> tokens;
-        size_t rec_end = 0;
-        resp::Status st;
-        while ((st = resp::parse(buf, pos, &rec_end, &tokens)) == resp::Status::NeedMore) {
-            if (!fill()) break; // EOF in mijlocul unei inregistrari
-        }
-
-        if (st == resp::Status::NeedMore) {
-            if (pos < buf.size()) truncate_tail(compacted + pos);
-            break; // istoricul complet ramane neatins
-        }
-        if (st == resp::Status::Malformed) {
-            preserve_as_corrupt("inregistrare malformata");
-            break;
-        }
-
-        const size_t rec_len = rec_end - pos;
-        pos = rec_end;
-
-        if (fmt == Fmt::Undetected) {
-            if (tokens.size() == 2 && tokens[0] == kMagicToken) {
-                uint64_t ver = 0;
-                if (!fsutil::parse_u64(tokens[1], &ver)) {
-                    preserve_as_corrupt("header ilegibil");
-                    break;
-                }
-                if (ver != kAofVersion) {
-                    preserve_as_corrupt("versiune viitoare, nesuportata");
-                    break;
-                }
-                fmt = Fmt::V3;
-                continue; // headerul se consuma, nu se redate
-            }
-            // fara header: formatele vechi. Distinctia v1/v2 se stabileste o
-            // singura data, pe prima inregistrare (nu per comanda, ca inainte):
-            // in v2, comanda e al doilea token; in v1, primul.
-            if (tokens.size() >= 2 && is_write_cmd(tokens[1])) fmt = Fmt::V2;
-            else fmt = Fmt::V1;
-            needs_rewrite_ = true;
-        }
-
-        AofRecord rec;
-        if (!build_record(fmt, tokens, &rec)) {
-            preserve_as_corrupt("meta invalida sau lipsa");
-            break;
-        }
-        replay(rec);
-        replayed++;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (replay_file(files[i], i + 1 == files.size())) continue;
+        // si fisierele de dupa el raman neredate, deci se pastreaza impreuna (commit_rewrite)
+        for (size_t j = i; j < files.size(); ++j) corrupt_.push_back(files[j].path());
+        needs_rewrite_ = true;
+        break;
     }
-
-    ::close(fd);
-    printf("AOF Recovery: %zu inregistrari redate (format: %s)\n", replayed,
-           fmt == Fmt::V3 ? "v3" : fmt == Fmt::V2 ? "v2" : fmt == Fmt::V1 ? "v1" : "necunoscut");
+    if (!files.empty()) {
+        segment_ = files.back().number;
+        printf("AOF Recovery: %zu inregistrari redate din %zu fisier(e)\n", replayed, files.size());
+    }
+    // ca Redis: dimensiunea de la pornire e baza pentru rescrierea automata
+    base_size_ = closed_bytes_;
+    // un crash intre redenumirea bazei si stergerea segmentelor pe care le inlocuieste
+    if (corrupt_.empty()) {
+        for (const AofFile& file : stale) ::unlink(file.path().c_str());
+    }
     replaying_ = false;
+    return clock;
 }
 
-bool AOFManager::start_rewrite() {
+bool AOFManager::start_rewrite(const uint64_t clock) {
+    // un lot care nu se poate scrie acum pleaca in segmentul nou, tot in ordine
+    if (!pending_.empty()) flush();
     std::lock_guard lock(mutex_);
-    if (rewrite_fd_ >= 0) return true;
-    base_size_ = size_.load(); // orice incercare reseteaza baza (vezi rewrite_due)
-    torn_retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    base_size_ = total_bytes(); // orice incercare reseteaza baza (vezi rewrite_due)
     publish_sizes();
-    rewrite_fd_ = ::open("appendonly.aof.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    // fisier nou, nu O_TRUNC: copilul unui server ucis mai poate scrie in cel vechi
+    ::unlink(kRewritePath);
+    rewrite_fd_ = ::open(kRewritePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (rewrite_fd_ < 0) {
         fprintf(stderr, "AOF: rescriere: nu pot crea fisierul temporar: %s\n", strerror(errno));
         return false;
     }
-    if (!fsutil::write_all(rewrite_fd_, kAofHeader, sizeof(kAofHeader) - 1)) {
+    const std::string header = encode_header(clock);
+    if (!fsutil::write_all(rewrite_fd_, header.data(), header.size())) {
         fprintf(stderr, "AOF: rescriere: headerul nu a putut fi scris\n");
-        ::close(rewrite_fd_);
-        rewrite_fd_ = -1;
-        ::unlink("appendonly.aof.tmp");
+        abort_locked();
+        return false;
+    }
+    // tot ce urmeaza dupa instantaneu ajunge in segmentul nou
+    if (!next_segment_locked(clock)) {
+        abort_locked();
         return false;
     }
     return true;
@@ -563,38 +590,17 @@ bool AOFManager::append_rewrite(const AofRecord& rec) {
 }
 
 void AOFManager::abort_locked() {
-    last_tail_ = 0;
     if (rewrite_fd_ >= 0) {
         ::close(rewrite_fd_);
         rewrite_fd_ = -1;
     }
-    ::unlink("appendonly.aof.tmp");
-    // fisierul original (vechi) ramane neatins: rescrierea poate fi reincercata
+    ::unlink(kRewritePath);
+    // segmentele raman toate in uz: rescrierea poate fi reincercata
 }
 
 void AOFManager::abort_rewrite() {
     std::lock_guard lock(mutex_);
     abort_locked();
-}
-
-bool AOFManager::append_tail(const uint64_t from) {
-    std::lock_guard lock(mutex_);
-    if (rewrite_fd_ < 0) return false;
-    const int in = ::open(kAofPath, O_RDONLY);
-    if (in < 0) return false;
-
-    std::string buf(1 << 16, '\0');
-    const uint64_t end = size_.load(std::memory_order_relaxed);
-    last_tail_ = end >= from ? end - from : 0;
-    bool ok = true;
-    for (uint64_t off = from; ok && off < end;) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), end - off));
-        ok = fsutil::pread_all(in, buf.data(), n, static_cast<off_t>(off)) && fsutil::write_all(rewrite_fd_, buf.data(), n);
-        off += n;
-    }
-    ::close(in);
-    if (!ok) fprintf(stderr, "AOF: rescriere: coada nu a putut fi copiata: %s\n", strerror(errno));
-    return ok;
 }
 
 bool AOFManager::commit_rewrite() {
@@ -612,55 +618,42 @@ bool AOFManager::commit_rewrite() {
         healthy_ = false;
         fprintf(stderr, "AOF: rescriere: close esuat: %s\n", strerror(errno));
         rewrite_fd_ = -1;
-        ::unlink("appendonly.aof.tmp");
+        ::unlink(kRewritePath);
         return false;
     }
     rewrite_fd_ = -1;
 
-    // fisierul corupt ramane pentru diagnostic: un link, ca un crash inainte de rename
-    // sa lase AOF-ul in loc (pornirea urmatoare reface rescrierea)
-    if (corrupt_) {
-        const std::string dst = std::string(kAofPath) + ".corrupt." + std::to_string(now_ms());
-        if (::link(kAofPath, dst.c_str()) != 0) {
+    // fisierele corupte raman pentru diagnostic: linkuri, ca un crash inainte de rename
+    // sa lase jurnalul in loc (pornirea urmatoare reface rescrierea)
+    for (const std::string& path : corrupt_) {
+        const std::string dst = path + ".corrupt." + std::to_string(now_ms());
+        if (::link(path.c_str(), dst.c_str()) != 0) {
             fprintf(stderr, "AOF: rescriere: nu pot pastra fisierul corupt: %s\n", strerror(errno));
-            ::unlink("appendonly.aof.tmp");
+            ::unlink(kRewritePath);
             return false;
         }
         printf("AOF: fisierul corupt pastrat pentru diagnostic: %s\n", dst.c_str());
-        corrupt_ = false;
     }
 
-    // substitutie atomica: ori vechiul fisier, ori cel nou v3, niciodata unul partial
-    if (::rename("appendonly.aof.tmp", kAofPath) != 0) {
+    // de aici recovery-ul porneste de la baza si ignora tot ce inlocuieste ea, deci un
+    // crash inainte de stergeri nu pierde si nu invie nimic
+    if (::rename(kRewritePath, AofFile{segment_ - 1, true}.path().c_str()) != 0) {
         healthy_ = false;
         fprintf(stderr, "AOF: rescriere: rename esuat: %s\n", strerror(errno));
-        ::unlink("appendonly.aof.tmp");
+        ::unlink(kRewritePath);
         return false;
     }
     fsutil::sync_dir();
+    std::vector<AofFile> live, stale;
+    std::string error;
+    list_aof(&live, &stale, &error); // ce ramane nesters acum sterge pornirea urmatoare
+    for (const AofFile& file : stale) ::unlink(file.path().c_str());
 
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
-    fd_ = ::open(kAofPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    // generatie noua: o sincronizare in zbor pe fd-ul vechi nu marcheaza fisierul nou
-    bump_generation_locked();
-    healthy_ = fd_ >= 0;
-    torn_ = false; // fisier nou: coada copiata se opreste la size_, inaintea octetilor rupti
+    corrupt_.clear();
     needs_rewrite_ = false;
-    size_ = written;
-    // baza e instantaneul, nu fisierul cu coada: daca scrierile din timpul
-    // copilului au umflat rezultatul, urmatoarea comanda mai rescrie o data
-    const uint64_t snapshot = written >= last_tail_ ? written - last_tail_ : written;
-    base_size_ = snapshot == 0 ? 1 : snapshot;
-    last_tail_ = 0;
-    // rewrite_fd_ a fost deja fdatasync-uit inainte de rename; acel inode e durabil
-    synced_ = healthy_ ? written : 0;
-    last_sync_epoch_ms_ = healthy_ ? now_ms() : last_sync_epoch_ms_;
-    publish_sync_locked();
+    closed_bytes_ = written;
+    base_size_ = written;
     publish_sizes();
-    sync_cv_.notify_all();
     printf("AOF: rescriere finalizata (%llu octeti)\n", static_cast<unsigned long long>(written));
-    return healthy_;
+    return true;
 }
