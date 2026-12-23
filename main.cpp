@@ -445,6 +445,7 @@ int main() {
             else if (r == net::FlushResult::Dead) schedule_close(c);
         }
         to_flush.clear();
+        db->checkpoint_step(); // dupa raspunsuri: serializarea unei camere nu le intarzie
 
         if (const auto now = chrono::steady_clock::now(); now >= next_sweep) {
             close_unauthenticated(now);

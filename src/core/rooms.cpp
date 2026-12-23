@@ -39,6 +39,7 @@ const char* Database::activate(Room& room, const bool recovery) {
     if (SnapshotManager::wakeup_room(room, record_pool, &saved_watermark) == SnapshotManager::Wake::Unreadable) {
         printf("Snapshot ilizibil pentru camera '%s'; comenzile ei sunt refuzate\n", room.name.c_str());
         room.unreadable = recovery;
+        room.first_uncovered = 0; // pana se rezolva, niciun segment nu se mai sterge
         room.state = RoomState::Sleeping;
         active_rooms.fetch_sub(1);
         return SNAPSHOT_UNREADABLE;
@@ -67,6 +68,7 @@ const char* Database::activate(Room& room, const bool recovery) {
     eviction.loaded(room);
     // tot ce are camera in jurnal e deja in starea ei; la recovery o spune replay_record
     if (!recovery) room.logged = aof.position();
+    room.first_uncovered = UINT64_MAX;
     room.state = RoomState::Active;
     return nullptr;
 }
@@ -83,7 +85,8 @@ bool Database::hibernate(Room& room) {
         return false;
     }
     EvictionManager::close(room);
-    EvictionManager::saved(room, room.cold.generation);
+    EvictionManager::saved(room);
+    room.first_uncovered = UINT64_MAX;
     global_metrics.tombstones.fetch_sub(room.tombstones.size(), std::memory_order_relaxed);
     global_metrics.cold_file_bytes.fetch_sub(room.cold.file_bytes, std::memory_order_relaxed);
     global_metrics.cold_obsolete_bytes.fetch_sub(room.cold.obsolete_bytes, std::memory_order_relaxed);
@@ -144,7 +147,7 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
     if (command == "ROOM.HIBERNATE") {
         if (name == "default") return "-ERR the default room is pinned\r\n";
         std::lock_guard lock(room->room_mutex);
-        if (rewrite_child_ > 0) return "-ERR AOF rewrite in progress, room stays active\r\n";
+        if (room->imaging) return "-ERR checkpoint in progress, room stays active\r\n";
         return hibernate(*room) ? "+OK\r\n" : "-ERR snapshot failed, room stays active\r\n";
     }
 
@@ -172,7 +175,7 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
 
 // COMPACT: fiecare camera activa cu fisier cold; octetii recuperati in total
 std::string Database::handle_compact() {
-    if (rewrite_child_ > 0) return "-ERR AOF rewrite in progress, try again later\r\n"; // vezi execute_in_room
+    if (imaged_) return "-ERR checkpoint in progress, try again later\r\n"; // vezi Room::imaging
     long long total = 0;
     bool ok = true;
     std::shared_lock rooms_lock(rooms_mutex);
@@ -203,11 +206,9 @@ void Database::hibernate_inactive_rooms() {
     for (const std::shared_ptr<Room>& room : candidates) {
         std::lock_guard room_lock(room->room_mutex);
 
-        // re-verificam sub lock: o comanda poate a ajuns la camera intre timp.
-        // In timpul rescrierii, copilul citeste snapshot-urile de acum, dar indexul
-        // cold de la fork: o hibernare ar pierde cheile evictate de atunci
+        // re-verificam sub lock: o comanda poate a ajuns la camera intre timp
         if (room->state != RoomState::Active || get_current_time_ms() - room->last_access_time <= ROOM_IDLE_MS ||
-            rewrite_child_ > 0) {
+            room->imaging) {
             continue;
         }
         if (!hibernate(*room)) {

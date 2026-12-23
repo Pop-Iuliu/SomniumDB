@@ -16,7 +16,6 @@
 #include <sys/stat.h>
 
 namespace {
-    constexpr char kRewritePath[] = "appendonly.aof.tmp";
     constexpr char kMagicToken[] = "SOMNIUM-AOF";
     constexpr char kMetaToken[] = "SOMNIUM-META";
     constexpr size_t kFlushBytes = 1 << 16; // peste atat, append() scrie singur
@@ -83,7 +82,7 @@ AOFManager::AOFManager(const Config& cfg)
 
 void AOFManager::publish_sizes() const {
     global_metrics.aof_bytes.store(total_bytes(), std::memory_order_relaxed);
-    global_metrics.aof_base_bytes.store(base_size_, std::memory_order_relaxed);
+    global_metrics.aof_checkpoint_bytes.store(checkpoint_bytes_, std::memory_order_relaxed);
 }
 
 AOFManager::~AOFManager() {
@@ -96,11 +95,6 @@ AOFManager::~AOFManager() {
         }
         ::close(fd_);
         fd_ = -1;
-    }
-    if (rewrite_fd_ >= 0) {
-        ::close(rewrite_fd_);
-        rewrite_fd_ = -1;
-        ::unlink(kRewritePath);
     }
 }
 
@@ -157,12 +151,6 @@ void AOFManager::encode(std::string& out, const std::string& room, const std::ve
     bulk_number(timestamp_ms);
     bulk_number(node_id);
     out.resize(static_cast<size_t>(p - out.data()));
-}
-
-std::string AOFManager::encode_record(const AofRecord& rec) {
-    std::string out;
-    encode(out, rec.room, rec.args, rec.expire_at, rec.timestamp_ms, rec.node_id);
-    return out;
 }
 
 void AOFManager::publish_sync_locked() const {
@@ -403,6 +391,7 @@ bool AOFManager::flush() {
     pending_.clear();
     if (pending_.capacity() > 4 * kFlushBytes) pending_.shrink_to_fit(); // o valoare uriasa nu ramane alocata
     size_.fetch_add(bytes, std::memory_order_relaxed);
+    since_checkpoint_ += bytes;
     publish_sizes();
     publish_sync_locked();
 
@@ -432,7 +421,7 @@ bool AOFManager::flush() {
 uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosition)>& replay,
                              const uint64_t covered_segment) {
     // PER-4: un jurnal care exista dar nu poate fi citit opreste pornirea, neatins: altfel
-    // serverul ar porni gol, iar prima rescriere ar inlocui istoricul
+    // serverul ar porni gol, iar primul checkpoint ar sterge istoricul
     const auto refuse = [](const std::string& what) {
         fprintf(stderr, "AOF: %s; pornirea e refuzata, fisierele raman neatinse\n", what.c_str());
         fflush(stdout);
@@ -442,7 +431,6 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
     if (std::string error; !list_aof(&files, &stale, &error)) refuse(error);
     if (files.empty() && covered_segment > 0) {
         segment_ = covered_segment;
-        needs_rewrite_ = true; // baza de la care porneste sirul nou
     } else if (!files.empty() && files.back().number < covered_segment) {
         refuse("jurnalul se opreste inaintea segmentului " + std::to_string(covered_segment) + ", numit de un snapshot");
     }
@@ -455,7 +443,7 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
         const std::string path = file.path();
         const auto fail = [&](const char* what) { refuse(path + ": " + what + ": " + strerror(errno)); };
         const auto corrupt = [&](const char* reason) {
-            printf("AOF: %s corupt (%s); starea redata pana aici se rescrie\n", path.c_str(), reason);
+            printf("AOF: %s corupt (%s); starea redata pana aici se salveaza in snapshot-uri\n", path.c_str(), reason);
             return false;
         };
         const int fd = ::open(path.c_str(), O_RDONLY);
@@ -523,8 +511,8 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
                     // singura data, pe prima inregistrare (nu per comanda, ca inainte):
                     // in v2, comanda e al doilea token; in v1, primul.
                     fmt = tokens.size() >= 2 && is_write_cmd(tokens[1]) ? Fmt::V2 : Fmt::V1;
-                    printf("AOF: %s are formatul vechi %s; se rescrie\n", path.c_str(), fmt == Fmt::V2 ? "v2" : "v1");
-                    needs_rewrite_ = true;
+                    printf("AOF: %s are formatul vechi %s; starea se salveaza in snapshot-uri\n", path.c_str(), fmt == Fmt::V2 ? "v2" : "v1");
+                    needs_checkpoint_ = true;
                 }
 
                 AofRecord rec;
@@ -541,38 +529,72 @@ uint64_t AOFManager::recover(const std::function<void(const AofRecord&, LogPosit
 
     for (size_t i = 0; i < files.size(); ++i) {
         if (replay_file(files[i], i + 1 == files.size())) continue;
-        // si fisierele de dupa el raman neredate, deci se pastreaza impreuna (commit_rewrite)
+        // si fisierele de dupa el raman neredate, deci se pastreaza impreuna (release_segments)
         for (size_t j = i; j < files.size(); ++j) corrupt_.push_back(files[j].path());
-        needs_rewrite_ = true;
+        needs_checkpoint_ = true;
         break;
     }
     if (!files.empty()) {
         segment_ = files.back().number;
         printf("AOF Recovery: %zu inregistrari redate din %zu fisier(e)\n", replayed, files.size());
     }
-    // ca Redis: dimensiunea de la pornire e baza pentru rescrierea automata
-    base_size_ = closed_bytes_;
-    // un crash intre redenumirea bazei si stergerea segmentelor pe care le inlocuieste
-    if (!needs_rewrite_) drop_replaced(stale);
+    since_checkpoint_ = closed_bytes_; // cat s-a redat acum s-ar reda si data viitoare
+    ::unlink("appendonly.aof.tmp"); // o rescriere intrerupta a versiunilor de dinainte de PER-10
     replaying_ = false;
     return clock;
 }
 
-// De la cel mai vechi: un peer deduce din lipsa segmentului urmator ca a ajuns la capat, deci
-// sirul pastrat nu are voie sa aiba goluri.
-void AOFManager::drop_replaced(const std::vector<AofFile>& stale) {
-    // un jurnal corupt sau in format vechi nu se poate trimite: peer-ii reiau de la baza noua
-    const uint64_t need = needs_rewrite_ ? UINT64_MAX : peers_need.load();
+bool AOFManager::rotate(const uint64_t clock) {
+    // un lot care nu se poate scrie acum pleaca in segmentul nou, tot in ordine
+    if (!pending_.empty()) flush();
+    std::lock_guard lock(mutex_);
+    since_checkpoint_ = 0;
+    return next_segment_locked(clock);
+}
+
+void AOFManager::checkpointed(const uint64_t bytes) {
+    checkpoint_bytes_ = bytes;
+    publish_sizes();
+}
+
+// De la cel mai vechi: un peer deduce din lipsa segmentului urmator ca a ajuns la capat, iar
+// recovery-ul refuza un sir cu goluri.
+void AOFManager::release_segments(const uint64_t uncovered) {
+    oldest_kept_ = UINT64_MAX;
+    std::vector<AofFile> live, stale;
+    std::string error;
+    if (!list_aof(&live, &stale, &error)) {
+        fprintf(stderr, "AOF: niciun segment sters: %s\n", error.c_str());
+        return;
+    }
+    const uint64_t end = std::min(uncovered, segment_);
+    if (needs_checkpoint_) {
+        if (end < segment_) return;
+        // linkuri, ca un crash inainte de stergeri sa lase jurnalul in loc
+        for (const std::string& path : corrupt_) {
+            const std::string dst = path + ".corrupt." + std::to_string(now_ms());
+            if (::link(path.c_str(), dst.c_str()) != 0) {
+                fprintf(stderr, "AOF: nu pot pastra fisierul corupt: %s\n", strerror(errno));
+                return;
+            }
+            printf("AOF: fisierul corupt pastrat pentru diagnostic: %s\n", dst.c_str());
+        }
+    }
+    // un jurnal corupt sau in format vechi nu se poate trimite: peer-ii reiau de la snapshot-uri
+    const uint64_t need = needs_checkpoint_ ? UINT64_MAX : peers_need.load();
+    for (const AofFile& f : live) {
+        if (f.number < end) stale.push_back(f); // tot in ordine: cele inlocuite de o baza sunt mai vechi
+    }
+
     const auto wanted = [&](const AofFile& f) { return !f.base && f.number >= need; };
-    std::error_code ec;
-    const auto size = [&](const AofFile& f) {
+    const auto size = [](const AofFile& f) {
+        std::error_code ec;
         const auto n = std::filesystem::file_size(f.path(), ec);
         return ec ? 0 : static_cast<uint64_t>(n);
     };
     uint64_t kept = 0;
     for (const AofFile& f : stale) kept += wanted(f) ? size(f) : 0;
     size_t dropped = 0;
-    oldest_kept_ = UINT64_MAX;
     for (const AofFile& f : stale) {
         if (wanted(f)) {
             if (kept <= backlog_) {
@@ -582,124 +604,19 @@ void AOFManager::drop_replaced(const std::vector<AofFile>& stale) {
             kept -= size(f);
             ++dropped;
         }
-        ::unlink(f.path().c_str());
+        if (::unlink(f.path().c_str()) != 0) {
+            fprintf(stderr, "AOF: nu pot sterge %s: %s\n", f.path().c_str(), strerror(errno));
+            return;
+        }
     }
     if (dropped > 0) {
         printf("AOF: %zu segment(e) asteptate de un peer sterse (SOMNIUM_REPL_BACKLOG_BYTES)\n", dropped);
     }
-}
-
-void AOFManager::release_segments() {
-    if (oldest_kept_ >= peers_need.load(std::memory_order_relaxed)) return;
-    oldest_kept_ = UINT64_MAX; // o eroare de citire a directorului nu se reia la fiecare comanda
-    std::vector<AofFile> live, stale;
-    std::string error;
-    if (list_aof(&live, &stale, &error)) drop_replaced(stale);
-}
-
-bool AOFManager::start_rewrite(const uint64_t clock) {
-    // un lot care nu se poate scrie acum pleaca in segmentul nou, tot in ordine
-    if (!pending_.empty()) flush();
-    std::lock_guard lock(mutex_);
-    base_size_ = total_bytes(); // orice incercare reseteaza baza (vezi rewrite_due)
-    publish_sizes();
-    // fisier nou, nu O_TRUNC: copilul unui server ucis mai poate scrie in cel vechi
-    ::unlink(kRewritePath);
-    rewrite_fd_ = ::open(kRewritePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (rewrite_fd_ < 0) {
-        fprintf(stderr, "AOF: rescriere: nu pot crea fisierul temporar: %s\n", strerror(errno));
-        return false;
-    }
-    const std::string header = encode_header(clock);
-    if (!fsutil::write_all(rewrite_fd_, header.data(), header.size())) {
-        fprintf(stderr, "AOF: rescriere: headerul nu a putut fi scris\n");
-        abort_locked();
-        return false;
-    }
-    // tot ce urmeaza dupa instantaneu ajunge in segmentul nou
-    if (!next_segment_locked(clock)) {
-        abort_locked();
-        return false;
-    }
-    return true;
-}
-
-bool AOFManager::append_rewrite(const AofRecord& rec) {
-    std::lock_guard lock(mutex_);
-    if (rewrite_fd_ < 0) return false;
-    const std::string data = encode_record(rec);
-    if (!fsutil::write_all(rewrite_fd_, data.data(), data.size())) {
-        fprintf(stderr, "AOF: rescriere: scriere esuata: %s\n", strerror(errno));
-        return false;
-    }
-    return true;
-}
-
-void AOFManager::abort_locked() {
-    if (rewrite_fd_ >= 0) {
-        ::close(rewrite_fd_);
-        rewrite_fd_ = -1;
-    }
-    ::unlink(kRewritePath);
-    // segmentele raman toate in uz: rescrierea poate fi reincercata
-}
-
-void AOFManager::abort_rewrite() {
-    std::lock_guard lock(mutex_);
-    abort_locked();
-}
-
-bool AOFManager::commit_rewrite() {
-    std::lock_guard lock(mutex_);
-    if (rewrite_fd_ < 0) return false;
-
-    struct stat sb{};
-    const uint64_t written = ::fstat(rewrite_fd_, &sb) == 0 ? static_cast<uint64_t>(sb.st_size) : 0;
-    if (!fsutil::sync_fd(rewrite_fd_)) {
-        fprintf(stderr, "AOF: rescriere: fdatasync esuat: %s\n", strerror(errno));
-        abort_locked();
-        return false;
-    }
-    if (::close(rewrite_fd_) != 0) {
-        healthy_ = false;
-        fprintf(stderr, "AOF: rescriere: close esuat: %s\n", strerror(errno));
-        rewrite_fd_ = -1;
-        ::unlink(kRewritePath);
-        return false;
-    }
-    rewrite_fd_ = -1;
-
-    // fisierele corupte raman pentru diagnostic: linkuri, ca un crash inainte de rename
-    // sa lase jurnalul in loc (pornirea urmatoare reface rescrierea)
-    for (const std::string& path : corrupt_) {
-        const std::string dst = path + ".corrupt." + std::to_string(now_ms());
-        if (::link(path.c_str(), dst.c_str()) != 0) {
-            fprintf(stderr, "AOF: rescriere: nu pot pastra fisierul corupt: %s\n", strerror(errno));
-            ::unlink(kRewritePath);
-            return false;
-        }
-        printf("AOF: fisierul corupt pastrat pentru diagnostic: %s\n", dst.c_str());
-    }
-
-    // de aici recovery-ul porneste de la baza si ignora tot ce inlocuieste ea, deci un
-    // crash inainte de stergeri nu pierde si nu invie nimic
-    if (::rename(kRewritePath, AofFile{segment_ - 1, true}.path().c_str()) != 0) {
-        healthy_ = false;
-        fprintf(stderr, "AOF: rescriere: rename esuat: %s\n", strerror(errno));
-        ::unlink(kRewritePath);
-        return false;
-    }
-    fsutil::sync_dir();
-    std::vector<AofFile> live, stale;
-    std::string error;
-    list_aof(&live, &stale, &error); // ce ramane nesters acum sterge pornirea urmatoare
-    drop_replaced(stale);
-
     corrupt_.clear();
-    needs_rewrite_ = false;
-    closed_bytes_ = written;
-    base_size_ = written;
+    needs_checkpoint_ = false;
+
+    std::lock_guard lock(mutex_);
+    closed_bytes_ = kept;
+    for (const AofFile& f : live) closed_bytes_ += f.number >= end && f.number < segment_ ? size(f) : 0;
     publish_sizes();
-    printf("AOF: rescriere finalizata (%llu octeti)\n", static_cast<unsigned long long>(written));
-    return true;
 }

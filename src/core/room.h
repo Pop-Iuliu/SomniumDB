@@ -67,6 +67,13 @@ public:
     // PER-8: toate inregistrarile camerei pana aici sunt in starea ei (activa) sau in
     // snapshot (adormita); {} = camera n-a avut inca un snapshot
     LogPosition logged;
+    // PER-10: primul segment cu o inregistrare a camerei pe care snapshot-ul de pe disc nu o
+    // acopera (UINT64_MAX = niciuna). Segmentele de la el incolo raman pe disc. 0 cat timp
+    // snapshot-ul e ilizibil: jurnalul poate fi singura copie
+    std::atomic<uint64_t> first_uncovered{UINT64_MAX};
+    // un checkpoint al camerei se scrie acum: nu hiberneaza si nu se compacteaza, altfel
+    // imaginea mai veche ar inlocui un snapshot mai nou
+    std::atomic<bool> imaging{false};
     // snapshot ilizibil la pornire: camera ramane refuzata, fiindca inregistrarile ei din
     // jurnal au fost sarite
     bool unreadable = false;

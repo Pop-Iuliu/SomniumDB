@@ -1,10 +1,9 @@
-"""S14 "padnags": rescrierea AOF in fundal, fara pauza pentru clienti.
+"""S14 "padnags": checkpoint-ul in fundal, fara pauza lunga pentru clienti.
 
-Verifica: in timpul rescrierii unui set mare de date, latenta clientilor ramane
-mica (instantaneul copy-on-write se scrie intr-un copil al fork-ului); scrierile
-si stergerile facute cat timp copilul scrie ajung in noul AOF prin coada de la
-fork si supravietuiesc restartului; o a doua cerere in timpul rescrierii e
-refuzata clar.
+Verifica: in timpul checkpoint-ului unui set mare de date, latenta clientilor ramane
+mica (camera se copiaza in memorie intre doua comenzi, iar alt thread o scrie); scrierile
+si stergerile facute cat timp se scrie raman in segmentul nou si supravietuiesc
+restartului; o a doua cerere in acest timp e refuzata clar.
 """
 
 import os
@@ -40,7 +39,7 @@ def sec_background(check):
         worst, i = 0.0, 0
         while True:
             t = time.time()
-            c.cmd("SET", f"during{i}", str(i))  # ajunge in coada de la fork
+            c.cmd("SET", f"during{i}", str(i))  # dupa imagine: doar in segmentul nou
             if i % 2 == 0:
                 c.cmd("DEL", f"k{i}")
             worst = max(worst, time.time() - t)
@@ -53,7 +52,7 @@ def sec_background(check):
         print(f"  rescriere: {took * 1000:.0f} ms, {i} scrieri in paralel, latenta maxima {worst * 1000:.1f} ms")
         check("rescrierea s-a terminat", not rewriting(c))
         check("latenta clientilor ramane mica in timpul rescrierii", worst < 0.15, f"{worst * 1000:.1f} ms")
-        check("fara fisier temporar ramas", not os.path.exists(os.path.join(srv.workdir, "appendonly.aof.tmp")))
+        check("fara fisier temporar ramas", not os.path.exists(os.path.join(srv.workdir, "room_default.bin.tmp")))
         c.close()
 
         srv.restart()

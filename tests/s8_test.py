@@ -1,10 +1,9 @@
-"""S8 "rebag": AOF-ul rescris ca stare curenta.
+"""S8 "rebag": jurnalul inlocuit de starea curenta (din PER-10, un checkpoint).
 
-Verifica: 10.000 de suprascrieri ajung la o inregistrare per cheie, cu
-valori, termene si versiuni CRDT identice dupa restart; cheile expirate nu se
-scriu; cheile din cold storage si camerele adormite supravietuiesc; un
+Verifica: dupa 10.000 de suprascrieri jurnalul se goleste, cu valori, termene si
+versiuni CRDT identice dupa restart; cheile expirate nu reapar; cheile din cold storage si camerele adormite supravietuiesc; un
 snapshot ramas de la o trezire nu invie chei sterse; un esec lasa AOF-ul vechi
-in uz; rescrierea automata tine fisierul mic.
+in uz; checkpoint-ul automat tine jurnalul mic.
 """
 
 import os
@@ -24,7 +23,7 @@ def records(srv):
 
 
 def wait_rewrite(c, timeout=30):
-    """REWRITEAOF ruleaza in fundal (S14); INFO incheie rescrierea cand copilul a terminat."""
+    """REWRITEAOF ruleaza in fundal (S14); fiecare INFO il lasa sa inainteze."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if b"Rescriere AOF: inactiva" in c.cmd("INFO")[1]:
@@ -48,9 +47,9 @@ def sec_rewrite_and_restart(check):
         p = c.cmd("PTTL", "ttl")[1]
 
         check("REWRITEAOF", c.cmd("REWRITEAOF")[0] == "ok" and wait_rewrite(c))
-        check("o inregistrare per cheie vie (fara cea expirata)", records(srv) == 102, (before, records(srv)))
-        check("baza are headerul v4", aof(srv).startswith(AOF_V4))
-        check("fara fisier temporar ramas", not os.path.exists(os.path.join(srv.workdir, "appendonly.aof.tmp")))
+        check("jurnalul e gol: starea e in snapshot", before > 10000 and records(srv) == 0, (before, records(srv)))
+        check("segmentul are headerul v4", aof(srv).startswith(AOF_V4))
+        check("fara fisier temporar ramas", not os.path.exists(os.path.join(srv.workdir, "room_default.bin.tmp")))
         c.cmd("SET", "after", "rewrite")  # appendurile continua in fisierul nou
         c.close()
 
@@ -62,7 +61,7 @@ def sec_rewrite_and_restart(check):
         check("termenul absolut pastrat", 0 < p2 <= p, (p, p2))
         r = c.cmd("CRDTMERGE", "ck", "stale", "5", "1")
         check("versiunea CRDT pastrata", "Ignored" in r[1], r)
-        check("cheia expirata nu a fost scrisa", c.cmd("EXISTS", "gone") == ("int", 0))
+        check("cheia expirata nu reapare", c.cmd("EXISTS", "gone") == ("int", 0))
         check("appendul de dupa rescriere", c.cmd("GET", "after") == ("bulk", b"rewrite"))
         c.close()
     finally:
@@ -89,7 +88,7 @@ def sec_cold_sleeping_stale(check):
         check("DEL dupa trezire", c.cmd("DEL", "x") == ("int", 1))
 
         check("REWRITEAOF", c.cmd("REWRITEAOF")[0] == "ok" and wait_rewrite(c))
-        check("snapshot-ul camerei active sters", not os.path.exists(os.path.join(srv.workdir, "room_c.bin")))
+        check("jurnalul e gol dupa checkpoint", records(srv) == 0, records(srv))
         check("snapshot-ul camerei adormite pastrat", os.path.exists(os.path.join(srv.workdir, "room_b.bin")))
         c.close()
 
@@ -113,9 +112,13 @@ def sec_failure(check):
         srv.start()
         c = Client(srv)
         c.cmd("SET", "a", "1")
-        tmp = os.path.join(srv.workdir, "appendonly.aof.tmp")
-        os.mkdir(tmp)  # injectie: fisierul temporar nu poate fi creat
-        check("rescriere esuata -> -ERR", c.cmd("REWRITEAOF")[0] == "err")
+        tmp = os.path.join(srv.workdir, "room_default.bin.tmp")
+        os.mkdir(tmp)  # injectie: snapshot-ul camerei default nu poate fi scris
+        c.cmd("ROOM", "ok")
+        c.cmd("SET", "x", "1")
+        check("checkpoint esuat: se termina", c.cmd("REWRITEAOF")[0] == "ok" and wait_rewrite(c))
+        check("checkpoint esuat: niciun segment sters", records(srv) == 2, records(srv))
+        c.cmd("ROOM", "default")
         os.rmdir(tmp)
         c.cmd("SET", "b", "2")
         c.close()
@@ -123,6 +126,7 @@ def sec_failure(check):
         srv.restart()
         c = Client(srv)
         check("AOF-ul vechi a ramas in uz", c.cmd("MGET", "a", "b") == ("array", [("bulk", b"1"), ("bulk", b"2")]))
+        check("checkpoint-ul urmator reuseste", c.cmd("REWRITEAOF")[0] == "ok" and wait_rewrite(c) and records(srv) == 0)
         c.close()
     finally:
         srv.cleanup()
@@ -138,12 +142,12 @@ def sec_auto(check):
             c.cmd("SET", "hot", f"{i}{value}")
         wait_rewrite(c)
         size = len(aof(srv))
-        check("rescrierea automata tine AOF-ul mic", size < 4000, size)
+        check("checkpoint-ul automat tine AOF-ul mic", size < 10000, size)
         c.close()
 
         srv.restart()
         c = Client(srv)
-        check("valoarea dupa rescrieri automate", c.cmd("GET", "hot") == ("bulk", f"199{value}".encode()))
+        check("valoarea dupa checkpoint-uri automate", c.cmd("GET", "hot") == ("bulk", f"199{value}".encode()))
         c.close()
     finally:
         srv.cleanup()

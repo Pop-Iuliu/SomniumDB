@@ -22,7 +22,7 @@
 // protocol de ordonare. Inregistrarile primite de la alti noduri poarta nodul
 // lor in meta si nu se mai trimit mai departe (nimic nu se intoarce in ecou).
 // Pozitia (fisier, offset) avanseaza doar pana la ultima inregistrare confirmata.
-// Un segment terminat duce la urmatorul, deci o rescriere (PER-6) nu retrimite nimic, iar
+// Un segment terminat duce la urmatorul, deci un checkpoint nu retrimite nimic, iar
 // segmentele de care un peer mai are nevoie se pastreaza pana la SOMNIUM_REPL_BACKLOG_BYTES.
 // PER-9: un peer nou, sau al carui segment a disparut, primeste intai camerele din snapshot-uri
 // (cu cheile cold si tombstone-urile), apoi jurnalul de la cel mai vechi fisier ramas. Fisierul

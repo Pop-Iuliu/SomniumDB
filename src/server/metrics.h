@@ -22,7 +22,7 @@ struct DbMetrics {
     std::atomic<uint64_t> cold_obsolete_bytes{0};
     std::atomic<uint64_t> cold_reclaimed_bytes{0};
     std::atomic<uint64_t> aof_bytes{0};
-    std::atomic<uint64_t> aof_base_bytes{0};
+    std::atomic<uint64_t> aof_checkpoint_bytes{0};
     std::atomic<uint64_t> aof_synced_bytes{0};     // prefixul durabil al generatiei curente
     std::atomic<uint64_t> aof_pending_bytes{0};    // octeti scrisi inca nesincronizati
     std::atomic<uint64_t> aof_generation{0};

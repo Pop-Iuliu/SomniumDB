@@ -39,18 +39,23 @@ Database::Database(const Config& cfg)
         this->replay_record(rec, end);
     }, covered_segment));
 
-    // 2) migrare explicita: AOF-urile vechi (v1/v2) sau corupte se rescriu ca baza.
-    //    Esecul opreste pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata
-    if (aof.needs_rewrite() && !rewrite_aof()) {
-        fprintf(stderr, "AOF: rescrierea de la pornire a esuat; pornirea e refuzata, fisierul ramane neatins\n");
-        fflush(stdout);
-        _exit(1);
-    }
-
-    // 3) abia acum deschidem append-ul, intr-un segment nou (daca nu l-a deschis rescrierea)
+    // 2) append-ul merge intr-un segment nou, peste orice pozitie redata sau salvata
     const uint64_t clock = clock_.next(get_current_time_ms(), 0);
-    if (!aof.open_file(clock)) {
-        fprintf(stderr, "AOF: deschiderea a esuat; scrierile sunt refuzate pana cand reuseste\n");
+    const bool opened = aof.open_file(clock);
+    if (!opened) fprintf(stderr, "AOF: deschiderea a esuat; scrierile sunt refuzate pana cand reuseste\n");
+
+    // 3) dupa un AOF vechi (v1/v2) sau corupt, toata starea trece in snapshot-uri. Esecul opreste
+    //    pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata
+    if (aof.needs_checkpoint()) {
+        if (opened) queue_uncovered();
+        while (checkpoint_) checkpoint_step(true);
+        if (aof.needs_checkpoint()) {
+            fprintf(stderr, "AOF: checkpoint-ul de la pornire a esuat; pornirea e refuzata, jurnalul ramane neatins\n");
+            fflush(stdout);
+            _exit(1);
+        }
+    } else if (opened) {
+        aof.release_segments(uncovered_segment()); // un crash inainte de stergeri
     }
     frontier_ = clock; // tot istoricul redat e deja in AOF
 }
@@ -81,10 +86,6 @@ std::string Database::get_client_room(const int client_fd) {
 std::string Database::execute(const int client_fd, const std::vector<std::string>& args, const bool resp3) {
     if (args.empty()) return "";
     resp3_ = resp3;
-    // aici nu e prins niciun lock: rescrierea ia singura registrul si camerele
-    finish_background_rewrite();
-    if (rewrite_child_ == 0 && aof.rewrite_due()) start_background_rewrite();
-    aof.release_segments();
 
     const std::string current_room = get_client_room(client_fd);
     std::string command = args[0];
@@ -132,7 +133,7 @@ const std::unordered_map<std::string, Database::Command> Database::kCommands = [
         {"ROOMS", {S::Connection, false, [](Database& db, const Call& c) { return db.handle_room_admin(c.command, c.args); }}},
         {"ROOM.", {S::Connection, false, [](Database& db, const Call& c) { return db.handle_room_admin(c.command, c.args); }}},
         {"REPLFRONTIER", {S::Connection, false, [](Database& db, const Call& c) { return db.handle_replfrontier(c.args); }}},
-        {"REWRITEAOF", {S::Connection, false, [](Database& db, const Call&) { return db.start_background_rewrite(); }}},
+        {"REWRITEAOF", {S::Connection, false, [](Database& db, const Call&) { return db.handle_rewriteaof(); }}},
         {"COMPACT", {S::Connection, false, [](Database& db, const Call&) { return db.handle_compact(); }}},
 
         // chei, in camera clientului

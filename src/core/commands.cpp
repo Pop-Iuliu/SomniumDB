@@ -17,6 +17,7 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
     std::lock_guard room_lock(room->room_mutex);
     if (const char* err = activate(*room)) return err;
 
+    const LogPosition before = aof.position();
     std::string reply;
     try {
         reply = cmd.run(*this, {call.client_fd, call.command, call.args, call.room_name, room.get()});
@@ -25,14 +26,16 @@ std::string Database::execute_in_room(const Command& cmd, const Call& call) {
         // ponytail: cheile de dinainte ale unei comenzi multi-cheie raman schimbate
         reply = "-ERR cold storage read error\r\n";
     }
-    if (cmd.scope == Command::Scope::Write) room->logged = aof.position();
+    if (aof.position() != before) {
+        room->logged = aof.position();
+        room->first_uncovered = std::min(room->first_uncovered.load(), before.segment);
+    }
 
     // evictare o singura data, dupa comanda: acopera scrierile, dar si cheile
     // reincarcate din cold storage de citiri (raspunsul e deja construit)
     eviction.evict_despised_keys(*room, record_pool);
-    // evictarea e cea care creste fisierul cold (STAB-2). Nu in timpul rescrierii AOF: copilul
-    // poate deschide dupa nume fisierul unei camere, iar compactarea il sterge
-    if (rewrite_child_ == 0 && EvictionManager::compact_due(room->cold)) {
+    // evictarea e cea care creste fisierul cold (STAB-2)
+    if (!room->imaging && EvictionManager::compact_due(room->cold)) {
         EvictionManager::compact(*room, get_current_time_ms());
     }
     return reply;
@@ -271,7 +274,7 @@ std::string Database::handle_info() {
         "Chei totale: " + std::to_string(global_metrics.keys_in_ram.load(std::memory_order_relaxed)) + "\n" +
         "Octeti rezidenti: " + std::to_string(global_metrics.resident_bytes.load(std::memory_order_relaxed)) + "\n" +
         "Tombstone-uri: " + std::to_string(global_metrics.tombstones.load(std::memory_order_relaxed)) + "\n" +
-        "Rescriere AOF: " + (rewrite_child_ > 0 ? "in curs" : "inactiva") + "\n" +
+        "Rescriere AOF: " + (checkpoint_ ? "in curs" : "inactiva") + "\n" +
         "Comenzi procesate: " + std::to_string(total_commands.load(std::memory_order_relaxed)) + "\n" +
         "AOF: " + std::string(aof.policy_name()) + (aof.healthy() ? " (sanatos)" : " (ERORI SCRIERE)") + "\n" +
         "AOF sync: age=" + std::to_string(aof_sync_age_ms()) + "ms pending=" +

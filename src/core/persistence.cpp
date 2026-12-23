@@ -1,141 +1,98 @@
-// Persistenta: replay-ul AOF la pornire si rescrierea lui (sincrona sau in fundal, S14).
-// dump_state() ia registrul si fiecare camera (lock = true); copilul fork-ului
-// nu ia niciun lock, fiindca alt thread le putea tine in momentul fork-ului.
+// Persistenta: replay-ul AOF la pornire si checkpoint-urile care il tin scurt (PER-10).
 #include "database.h"
 #include "../storage/fs_util.h"
 #include <algorithm>
 #include <cctype>
 #include <climits>
-#include <cstdlib>
-#include <sys/wait.h>
-#include <unistd.h>
 
-// AOF-ul rescris ca stare curenta (si migrarea v1/v2, aceeasi operatie):
-// camerele active din RAM, cele adormite din snapshot (citit intr-o camera
-// temporara, fara trezire si fara buget) si cheile din cold storage. Cheile
-// expirate nu se scriu. Temporar -> fsync -> rename: un esec lasa AOF-ul vechi.
-// ponytail: sincron pe thread-ul de comenzi; rescriere in fundal cand pauza se masoara
-bool Database::rewrite_aof() {
-    if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return false;
-    if (!discard_active_snapshots() || !dump_state([this](const AofRecord& rec) { return aof.append_rewrite(rec); }, true)) {
-        aof.abort_rewrite();
-        printf("AOF: rescrierea a esuat; fisierul vechi ramane in uz\n");
-        return false;
-    }
-    return aof.commit_rewrite();
-}
-
-// noul AOF nu mai contine DEL-urile: un snapshot ramas de la ultima trezire a unei
-// camere active s-ar incarca la replay si ar invia cheile sterse de atunci. Stergerile ajung
-// pe disc inaintea bazei, altfel un snapshot vechi ar parea ca o acopera (AOFManager::kInBase)
-bool Database::discard_active_snapshots() {
-    std::shared_lock rooms_lock(rooms_mutex);
-    for (const auto& [name, room] : rooms) {
-        std::lock_guard room_lock(room->room_mutex);
-        if (room->state == RoomState::Sleeping) continue;
-        if (!SnapshotManager::discard(name)) return false;
-        EvictionManager::saved(*room, 0);
-    }
-    fsutil::sync_dir();
+bool Database::start_checkpoint() {
+    if (!aof.rotate(clock_.next(get_current_time_ms(), 0))) return false;
+    queue_uncovered();
     return true;
 }
 
-// camerele active din RAM, cele adormite din snapshot (citit intr-o camera
-// temporara, fara trezire si fara buget), cheile din cold storage si
-// tombstone-urile. Cheile expirate nu se scriu.
-bool Database::dump_state(const std::function<bool(const AofRecord&)>& write, const bool lock) {
-    const long long now = get_current_time_ms();
-    bool ok = true;
-    {
-        std::shared_lock rooms_lock(rooms_mutex, std::defer_lock);
-        if (lock) rooms_lock.lock();
-        for (const auto& [name, room] : rooms) {
-            std::unique_lock room_lock(room->room_mutex, std::defer_lock);
-            if (lock) room_lock.lock();
-            const auto emit = [&](const std::string& key, const Record& r) {
-                if (ok && !r.expired(now)) ok = write({name, {"SET", key, r.value}, r.expire_at, r.timestamp_ms, r.node_id});
-            };
-            Room snapshot(name);
-            snapshot.logged = room->logged;
-            const Room* source = room.get();
-            if (room->state == RoomState::Sleeping) {
-                uint64_t unused = 0;
-                if (room->unreadable || SnapshotManager::wakeup_room(snapshot, record_pool, &unused) ==
-                                            SnapshotManager::Wake::Unreadable) {
-                    return false; // jurnalul vechi ramane singura copie
-                }
-                source = &snapshot;
-            }
-            for (const auto& [key, r] : source->keys) emit(key, *r);
-            if (ok && !EvictionManager::for_each(*source, emit)) ok = false;
-            for (const auto& [key, v] : source->tombstones) {
-                if (ok) ok = write({name, {"DEL", key}, 0, v.ts, v.node});
-            }
-            for (const auto& [key, r] : snapshot.keys) record_pool.destroy(r);
-            if (!ok) return false;
-        }
-    }
-    return ok;
+std::string Database::handle_rewriteaof() {
+    if (checkpoint_) return "-ERR checkpoint already in progress\r\n";
+    return start_checkpoint() ? "+Background checkpoint started\r\n" : "-ERR checkpoint failed, AOF kept\r\n";
 }
 
-std::string Database::start_background_rewrite() {
-    if (rewrite_child_ > 0) return "-ERR AOF rewrite already in progress\r\n";
-    // ce se scrie dupa fork ajunge in segmentul nou, deci peste instantaneu la redare
-    if (!aof.start_rewrite(clock_.next(get_current_time_ms(), 0))) return "-ERR AOF rewrite failed, previous AOF kept\r\n";
-    if (!discard_active_snapshots()) {
-        aof.abort_rewrite();
-        return "-ERR AOF rewrite failed, previous AOF kept\r\n";
+void Database::queue_uncovered() {
+    checkpoint_ = true;
+    checkpoint_failed_ = false;
+    checkpoint_bytes_ = 0;
+    std::shared_lock rooms_lock(rooms_mutex);
+    for (const auto& [name, room] : rooms) {
+        if (room->state != RoomState::Sleeping && room->first_uncovered != UINT64_MAX) to_image_.push_back(room);
     }
-
-    pid_t pid;
-    {
-        // instantaneu copy-on-write (Kemper & Neumann, HyPer, ICDE 2011): cu registrul
-        // si toate camerele prinse, niciun thread nu e la jumatatea unei modificari
-        std::shared_lock rooms_lock(rooms_mutex);
-        std::vector<std::unique_lock<std::mutex>> room_locks;
-        for (const auto& [name, room] : rooms) room_locks.emplace_back(room->room_mutex);
-        pid = fork();
-        if (pid == 0) {
-            // copilul: fara lacate (raman "prinse" de copia acestui thread), fara stdio
-            // si fara mutexul AOF (alt thread le putea tine la fork); doar write()
-            const int fd = aof.rewrite_fd();
-            std::string buf;
-            bool ok = true;
-            const auto write = [&](const AofRecord& rec) {
-                buf += AOFManager::encode_record(rec);
-                if (buf.size() >= (1 << 16)) {
-                    ok = fsutil::write_all(fd, buf.data(), buf.size());
-                    buf.clear();
-                }
-                return ok;
-            };
-            ok = dump_state(write, false) && fsutil::write_all(fd, buf.data(), buf.size()) && fsutil::sync_fd(fd);
-            _exit(ok ? 0 : 1);
-        }
-        // inca sub lacatele camerelor: nicio hibernare nu incape intre fork si aici
-        if (pid > 0) rewrite_child_ = pid;
-    }
-    if (pid < 0) {
-        aof.abort_rewrite();
-        return "-ERR AOF rewrite failed (fork), previous AOF kept\r\n";
-    }
-    printf("AOF: rescriere in fundal pornita (pid %d)\n", static_cast<int>(pid));
-    return "+Background AOF rewrite started\r\n";
 }
 
-void Database::finish_background_rewrite() {
-    if (rewrite_child_ <= 0) return;
-    int status = 0;
-    const pid_t done = waitpid(rewrite_child_, &status, WNOHANG);
-    if (done == 0) return;
-    rewrite_child_ = 0;
+uint64_t Database::uncovered_segment() {
+    uint64_t oldest = UINT64_MAX;
+    std::shared_lock rooms_lock(rooms_mutex);
+    for (const auto& [name, room] : rooms) oldest = std::min(oldest, room->first_uncovered.load());
+    return oldest;
+}
 
-    // baza + segmentul deschis inainte de fork: inregistrarile poarta starea rezultata,
-    // deci se redau exact la starea curenta, oricand a citit copilul
-    const bool child_ok = done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (child_ok && aof.commit_rewrite()) return;
-    aof.abort_rewrite();
-    printf("AOF: rescrierea in fundal a esuat; fisierul vechi ramane in uz\n");
+// ponytail: toata camera intr-o singura pauza; in felii (PER-11) daca pauza masurata trece de 10 ms
+void Database::image_room(const std::shared_ptr<Room>& room) {
+    if (!EvictionManager::open(*room)) {
+        checkpoint_failed_ = true;
+        return;
+    }
+    // tot ce are camera in jurnal e deja in starea ei
+    image_position_ = room->logged = aof.position();
+    room->imaging = true;
+    imaged_ = room;
+    std::string image = SnapshotManager::image(*room, watermark_);
+    checkpoint_bytes_ += image.size();
+    // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
+    image_written_ = std::async(std::launch::async, [name = room->name, image = std::move(image),
+                                                     fd = room->cold.fd, delay = snapshot_delay_ms_] {
+        return SnapshotManager::write_image(name, image, fd, delay);
+    });
+}
+
+void Database::finish_image() {
+    const bool ok = image_written_.get();
+    const std::shared_ptr<Room> room = std::move(imaged_);
+    std::lock_guard room_lock(room->room_mutex);
+    room->imaging = false;
+    if (!ok) {
+        checkpoint_failed_ = true;
+        return;
+    }
+    EvictionManager::saved(*room);
+    // scrierile de dupa imagine sunt cel mai devreme in segmentul ei
+    room->first_uncovered = room->logged > image_position_ ? image_position_.segment : UINT64_MAX;
+}
+
+void Database::checkpoint_step(const bool wait) {
+    if (!checkpoint_) {
+        if (aof.release_due()) aof.release_segments(uncovered_segment());
+        if (!aof.checkpoint_due() || !start_checkpoint()) return;
+    }
+    if (image_written_.valid()) {
+        if (!wait && image_written_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        finish_image();
+    }
+    while (!to_image_.empty()) {
+        const std::shared_ptr<Room> room = to_image_.back();
+        // ocupata de watchdog (hibernare): bucla nu asteapta I/O, reincearca la pasul urmator
+        const std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
+        if (!room_lock) return;
+        to_image_.pop_back();
+        if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) continue; // a hibernat intre timp
+        image_room(room);
+        if (image_written_.valid()) return;
+    }
+    checkpoint_ = false;
+    if (checkpoint_failed_) {
+        printf("Checkpoint esuat; niciun segment AOF nu se sterge\n");
+        return;
+    }
+    aof.checkpointed(checkpoint_bytes_);
+    aof.release_segments(uncovered_segment());
+    printf("Checkpoint terminat (%llu octeti)\n", static_cast<unsigned long long>(checkpoint_bytes_));
 }
 
 void Database::replay_record(const AofRecord& rec, const LogPosition end) {
@@ -151,6 +108,7 @@ void Database::replay_record(const AofRecord& rec, const LogPosition end) {
         return;
     }
     room->logged = end;
+    room->first_uncovered = std::min(room->first_uncovered.load(), end.segment);
 
     std::string command = rec.args[0];
     std::ranges::transform(command, command.begin(), ::toupper);
@@ -184,7 +142,7 @@ void Database::apply_record(const AofRecord& rec, const std::string& command, Ro
         r->expire_at = rec.expire_at;
         r->timestamp_ms = hlc::normalize(ts);
         r->node_id = static_cast<uint32_t>(node);
-        clear_tomb(room, key); // ca live: altfel rescrierea pune DEL-ul vechi dupa valoare
+        clear_tomb(room, key); // ca live: altfel snapshot-ul ar tine si valoarea, si DEL-ul vechi
         clock_.observe(r->timestamp_ms); // dupa restart, scrierile locale depasesc istoricul
     };
 

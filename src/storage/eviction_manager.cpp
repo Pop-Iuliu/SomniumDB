@@ -69,16 +69,20 @@ EvictionManager::EvictionManager(const Config& cfg) : max_keys_per_room(cfg.max_
     });
 }
 
+bool EvictionManager::open(Room& room) {
+    return room.cold.index.empty() || open_cold(room);
+}
+
 bool EvictionManager::sync(Room& room) {
     return room.cold.index.empty() || (open_cold(room) && fsutil::sync_fd(room.cold.fd));
 }
 
-void EvictionManager::saved(Room& room, const uint64_t generation) {
+void EvictionManager::saved(Room& room) {
     ColdFile& c = room.cold;
-    if (c.saved_generation != 0 && c.saved_generation != generation && c.saved_generation != c.generation) {
+    if (c.saved_generation != 0 && c.saved_generation != c.generation) {
         ::unlink(cold_path(room.name, c.saved_generation).c_str());
     }
-    c.saved_generation = generation;
+    c.saved_generation = c.generation;
 }
 
 void EvictionManager::loaded(const Room& room) {

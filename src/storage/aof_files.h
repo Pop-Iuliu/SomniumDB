@@ -2,8 +2,9 @@
 
 // PER-6: fisierele jurnalului. appendonly.<n>.aof e segmentul n, iar
 // appendonly.<n>.base.aof tine starea care inlocuieste tot pana la segmentul n,
-// inclusiv. appendonly.aof, din versiunile vechi, e segmentul 0. Fara manifest:
-// ordinea e in nume, deci lista directorului ajunge.
+// inclusiv (o scriau versiunile de dinainte de PER-10; se citeste ca un segment).
+// appendonly.aof, din versiunile vechi, e segmentul 0. Fara manifest: ordinea e in nume, iar
+// stergerile merg de la cel mai vechi, deci lista directorului ajunge.
 
 #include <algorithm>
 #include <cstdint>
@@ -60,8 +61,9 @@ inline bool list_aof(std::vector<AofFile>* live, std::vector<AofFile>* stale, st
     live->assign(first, all.end());
     if (live->empty()) return true;
 
-    // baza apare doar dupa ce segmentul urmator exista; fara baza, sirul incepe la 0 sau la 1
-    uint64_t expected = live->front().base ? live->front().number + 1 : std::min<uint64_t>(live->front().number, 1);
+    // baza aparea doar dupa ce segmentul urmator exista; fara baza, sirul incepe oriunde
+    // (PER-10: segmentele acoperite de snapshot-uri se sterg)
+    uint64_t expected = live->front().number + live->front().base;
     for (size_t i = live->front().base; i < live->size(); ++i) {
         if ((*live)[i].number != expected) break;
         ++expected;

@@ -62,15 +62,17 @@ public:
     // inchide descriptorul; urmatoarea folosire il redeschide
     static void close(Room& room);
 
+    // deschide fisierul, daca exista valori in el; false = nu se poate deschide
+    static bool open(Room& room);
+
     // PER-8, in jurul snapshot-ului. sync: valorile cold pe disc inainte ca indexul sa le
-    // numeasca. saved: snapshot-ul de pe disc numeste acum `generation` (0 = nu mai exista),
-    // deci cea numita inainte se poate sterge. loaded: la fel, dupa o incarcare la care au
+    // numeasca. saved: snapshot-ul de pe disc numeste acum generatia curenta, deci cea numita inainte se poate sterge. loaded: la fel, dupa o incarcare la care au
     // ramas alte generatii pe disc (crash in timpul unei compactari sau hibernari)
     static bool sync(Room& room);
-    static void saved(Room& room, uint64_t generation);
+    static void saved(Room& room);
     void loaded(const Room& room);
 
-    // fiecare cheie din cold storage-ul camerei, cu inregistrarea ei (rescrierea AOF);
+    // fiecare cheie din cold storage-ul camerei, cu inregistrarea ei (resincronizarea unui peer);
     // false = o citire a esuat. Nu schimba camera: merge si pe una adormita, si in copilul fork-ului
     static bool for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn);
 
