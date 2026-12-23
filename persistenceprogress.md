@@ -314,16 +314,16 @@ The default of `SOMNIUM_REPL_BACKLOG_BYTES` is 256 MB, as proposed (PER-9).
 
 ## Found by the review, not in this plan
 
-Bugs that this plan neither needs nor fixes. They can be fixed at any time, separately.
+Bugs that this plan neither needed nor fixed. All six were fixed together after PER-11, each with a test that failed before.
 
-| Bug | Where |
-| --- | --- |
-| A record over 4 MB makes the replicator load and send the whole rest of the AOF | `replicator.cpp:241` |
-| After a failed `everysec` `fdatasync`, writes are still accepted | `aof_manager.cpp:253` |
-| Under `always`, replies are sent even when the AOF `write()` failed (the gap noted in STAB-4) | `main.cpp`, group commit |
-| `MSET` with the same key twice gives different values on peers | `commands.cpp:109` |
-| A v2 AOF written with lowercase commands is detected as v1, and its data is dropped | `aof_manager.cpp:507` |
-| A huge `SOMNIUM_MAX_CLOCK_OFFSET_MS` overflows, and every merge is refused | `crdt.cpp:36` |
+| Bug | Fix | Test |
+| --- | --- | --- |
+| A record over 4 MB made the replicator load and send the whole rest of the AOF | The read buffer doubles until the record fits | `sec_big_record` |
+| After a failed `everysec` `fdatasync`, writes were still accepted | Writes get `-MISCONF` until a checkpoint started after the failure succeeds, one attempt per second. Retrying `fdatasync` is not enough: the kernel may already have dropped the pages | `sec_failed_sync` (`stab`) |
+| Under `always`, replies were sent even when the AOF `write()` failed (the gap noted in STAB-4) | The server exits without replying, as it already did for `fdatasync` | `sec_always_write_failure` (`stab`) |
+| `MSET` with the same key twice gave different values on peers | Only the last value of a key is sent | `sec_mset_repeated_key` |
+| A v2 AOF written with lowercase commands was detected as v1, and its data was dropped | Commands are recognized in any case | `sec_old_formats` |
+| A huge `SOMNIUM_MAX_CLOCK_OFFSET_MS` overflowed, and every merge was refused | The clocks are subtracted instead of adding the limit | `sec_huge_clock_offset` |
 
 ## Deferred
 
