@@ -139,7 +139,9 @@ void EvictionManager::evict_despised_keys(Room& room, PoolAllocator<Record, 1024
             break;
         }
 
-        c.index[it->first] = {c.file_bytes, data.size()};
+        const ColdFile::Ref ref{c.file_bytes, data.size()};
+        c.index[it->first] = ref;
+        if (room.image) room.image->add(it->first, ref);
         c.file_bytes += data.size();
         global_metrics.cold_file_bytes.fetch_add(data.size(), std::memory_order_relaxed);
         global_metrics.keys_evicted.fetch_add(1, std::memory_order_relaxed);
@@ -165,7 +167,9 @@ std::optional<Record> EvictionManager::take(Room& room, const std::string& key) 
     c.index.erase(it);
     c.obsolete_bytes += ref.len;
     global_metrics.cold_obsolete_bytes.fetch_add(ref.len, std::memory_order_relaxed);
-    return decode(raw);
+    Record r = decode(raw);
+    if (room.image) room.image->add(key, r);
+    return r;
 }
 
 bool EvictionManager::for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn) {

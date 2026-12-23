@@ -44,6 +44,15 @@ const char* Database::activate(Room& room, const bool recovery) {
         active_rooms.fetch_sub(1);
         return SNAPSHOT_UNREADABLE;
     }
+    // imaginea unui checkpoint poate tine chei pe care camera le uitase deja, la expirare: nu au voie
+    // sa o scoata din buget. La recovery raman: un PERSIST din jurnal le poate gasi
+    if (!recovery) {
+        std::erase_if(room.keys, [&](const auto& entry) {
+            if (!entry.second->expired(room.last_access_time)) return false;
+            record_pool.destroy(entry.second);
+            return true;
+        });
+    }
     const size_t cost = room.keys_cost();
     if (!recovery && !eviction.fits(cost)) {
         // camera nu incape in SOMNIUM_MAXMEMORY: renuntam la ce am incarcat;

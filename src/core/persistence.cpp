@@ -33,23 +33,23 @@ uint64_t Database::uncovered_segment() {
     return oldest;
 }
 
-// ponytail: toata camera intr-o singura pauza; in felii (PER-11) daca pauza masurata trece de 10 ms
-void Database::image_room(const std::shared_ptr<Room>& room) {
-    if (!EvictionManager::open(*room)) {
+void Database::write_image() {
+    Room& room = *imaged_;
+    room.image = nullptr;
+    checkpoint_bytes_ += image_->size();
+    image_position_ = image_->position();
+    if (!EvictionManager::open(room)) {
         checkpoint_failed_ = true;
-        return;
+        room.imaging = false;
+        imaged_.reset();
+    } else {
+        // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
+        image_written_ = std::async(std::launch::async, [name = room.name, image = std::move(*image_), fd = room.cold.fd,
+                                                         delay = snapshot_delay_ms_]() mutable {
+            return SnapshotManager::write_image(name, std::move(image), fd, delay);
+        });
     }
-    // tot ce are camera in jurnal e deja in starea ei
-    image_position_ = room->logged = aof.position();
-    room->imaging = true;
-    imaged_ = room;
-    std::string image = SnapshotManager::image(*room, watermark_);
-    checkpoint_bytes_ += image.size();
-    // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
-    image_written_ = std::async(std::launch::async, [name = room->name, image = std::move(image),
-                                                     fd = room->cold.fd, delay = snapshot_delay_ms_] {
-        return SnapshotManager::write_image(name, image, fd, delay);
-    });
+    image_.reset();
 }
 
 void Database::finish_image() {
@@ -66,33 +66,52 @@ void Database::finish_image() {
     room->first_uncovered = room->logged > image_position_ ? image_position_.segment : UINT64_MAX;
 }
 
-void Database::checkpoint_step(const bool wait) {
+bool Database::checkpoint_step(const bool wait) {
     if (!checkpoint_) {
         if (aof.release_due()) aof.release_segments(uncovered_segment());
-        if (!aof.checkpoint_due() || !start_checkpoint()) return;
+        if (!aof.checkpoint_due() || !start_checkpoint()) return false;
     }
     if (image_written_.valid()) {
-        if (!wait && image_written_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        if (!wait && image_written_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
         finish_image();
     }
-    while (!to_image_.empty()) {
-        const std::shared_ptr<Room> room = to_image_.back();
+    while (image_ || !to_image_.empty()) {
+        const std::shared_ptr<Room> room = image_ ? imaged_ : to_image_.back();
         // ocupata de watchdog (hibernare): bucla nu asteapta I/O, reincearca la pasul urmator
         const std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
-        if (!room_lock) return;
-        to_image_.pop_back();
-        if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) continue; // a hibernat intre timp
-        image_room(room);
-        if (image_written_.valid()) return;
+        if (!room_lock) return false;
+        if (!image_) {
+            to_image_.pop_back();
+            if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) continue; // a hibernat intre timp
+            // tot ce are camera in jurnal e deja in starea ei
+            room->logged = aof.position();
+            room->imaging = true;
+            imaged_ = room;
+            room->image = &image_.emplace(room->logged);
+            slice_end_ = std::chrono::steady_clock::now();
+        }
+        // cel putin o felie. Dupa o iteratie cu multe comenzi (pana la 8192 de client), cat au durat
+        // ele, pana la 5 ms, sau un sfert daca au durat mult: altfel jurnalul ar creste mai repede
+        // decat avanseaza copierea, iar o tabela care tot creste ar relua-o la nesfarsit
+        const auto start = std::chrono::steady_clock::now();
+        const auto busy = start - slice_end_;
+        const auto share = std::max(std::min<std::chrono::nanoseconds>(busy, std::chrono::milliseconds(5)), busy / 4);
+        while (!image_->step(*room, watermark_)) {
+            slice_end_ = std::chrono::steady_clock::now();
+            if (slice_end_ - start >= share) return true;
+        }
+        write_image();
+        if (image_written_.valid()) return false;
     }
     checkpoint_ = false;
     if (checkpoint_failed_) {
         printf("Checkpoint esuat; niciun segment AOF nu se sterge\n");
-        return;
+        return false;
     }
     aof.checkpointed(checkpoint_bytes_);
     aof.release_segments(uncovered_segment());
     printf("Checkpoint terminat (%llu octeti)\n", static_cast<unsigned long long>(checkpoint_bytes_));
+    return false;
 }
 
 void Database::replay_record(const AofRecord& rec, const LogPosition end) {
