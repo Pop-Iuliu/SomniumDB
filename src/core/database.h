@@ -9,7 +9,7 @@
 #include <memory>
 #include <atomic>
 #include <functional>
-#include <sys/types.h>
+#include <future>
 #include "pubsub.h"
 #include "pool_allocator.h"
 #include "../storage/aof_manager.h"
@@ -100,16 +100,22 @@ private:
     void replay_record(const AofRecord& rec, LogPosition end);
     void apply_record(const AofRecord& rec, const std::string& command, Room& room); // room_mutex prins
 
-    // AOF rescris ca stare curenta, sincron (migrarea v1/v2 la pornire)
-    bool rewrite_aof();
-    // rescrierea in fundal (S14): segment nou, apoi fork + instantaneu copy-on-write
-    // in copil, care devine baza; raspunsul RESP al comenzii
-    std::string start_background_rewrite();
-    void finish_background_rewrite(); // la inceputul fiecarei comenzi
-    // starea curenta ca inregistrari AOF; lock = false in copilul fork-ului
-    bool dump_state(const std::function<bool(const AofRecord&)>& write, bool lock);
-    bool discard_active_snapshots(); // false = unul a ramas pe disc
-    std::atomic<pid_t> rewrite_child_{0}; // copilul care scrie instantaneul, 0 = niciunul
+    // PER-10: un checkpoint trece pe un segment nou, apoi salveaza pe rand camerele active cu
+    // scrieri neacoperite: imaginea in memorie aici, pe thread-ul de comenzi, iar scrierea pe
+    // alt thread. La sfarsit se sterg segmentele de care nu mai are nevoie nimeni. O camera
+    // care nu s-a putut salva nu sterge nimic, iar jurnalul ei ramane.
+    bool start_checkpoint();
+    void queue_uncovered();             // camerele active cu scrieri neacoperite
+    void image_room(const std::shared_ptr<Room>& room); // room_mutex prins
+    void finish_image();
+    uint64_t uncovered_segment();       // cel mai vechi segment cu scrieri neacoperite
+    bool checkpoint_ = false;           // in curs; toate, doar thread-ul de comenzi
+    bool checkpoint_failed_ = false;
+    uint64_t checkpoint_bytes_ = 0;
+    std::vector<std::shared_ptr<Room>> to_image_;
+    std::shared_ptr<Room> imaged_;      // camera a carei imagine se scrie acum
+    LogPosition image_position_;
+    std::future<bool> image_written_;
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.
@@ -145,6 +151,7 @@ private:
     std::string handle_crdtmerge(const std::string& room_name, Room& room, const std::vector<std::string>& args);
     std::string handle_info();
     std::string handle_compact();
+    std::string handle_rewriteaof();
     std::string handle_room_admin(const std::string& command, const std::vector<std::string>& args);
     std::string handle_room(int client_fd, const std::vector<std::string>& args);
     std::string handle_subscribe(int client_fd, const std::vector<std::string>& args);
@@ -187,6 +194,10 @@ public:
     // versiunea pana la care toate scrierile locale sunt deja in AOF (pentru REPLFRONTIER)
     const std::atomic<uint64_t>& replication_frontier() const { return frontier_; }
     std::atomic<uint64_t>& replication_needed() { return aof.peers_need; }
+
+    // avanseaza checkpoint-ul in curs, sau porneste unul cand jurnalul a crescut destul; bucla de
+    // evenimente il cheama intre comenzi, dupa flush_aof(). wait: asteapta scrierea (pornirea)
+    void checkpoint_step(bool wait = false);
 
     void hibernate_inactive_rooms();
     void clean_expired_keys();

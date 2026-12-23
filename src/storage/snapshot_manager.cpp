@@ -64,10 +64,6 @@ bool SnapshotManager::has_snapshot(const std::string& room_name) {
     return ::stat(snapshot_path(room_name).c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
 }
 
-bool SnapshotManager::discard(const std::string& room_name) {
-    return !has_snapshot(room_name) || ::unlink(snapshot_path(room_name).c_str()) == 0;
-}
-
 std::vector<std::pair<std::string, LogPosition>> SnapshotManager::list() {
     constexpr std::string_view prefix = "room_", suffix = ".bin";
     std::vector<std::pair<std::string, LogPosition>> out;
@@ -199,99 +195,115 @@ bool SnapshotManager::parse(const std::string_view data, Room& room, PoolAllocat
     return true;
 }
 
-bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, const uint64_t watermark,
-                                     const int delay_ms) {
-    // SOMNIUM_SNAPSHOT_DELAY_MS tine thread-ul de intretinere ocupat, ca testele
-    // sa vada ca sincronizarea AOF nu mai asteapta dupa snapshot.
-    if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+namespace {
+    // Fisierul temporar al unui snapshot: scriere cu suma de control din mers, apoi
+    // fdatasync + close + rename. Dupa prima eroare nu mai scrie nimic, iar commit() e false.
+    class SnapshotFile {
+    public:
+        // delay_ms (SOMNIUM_SNAPSHOT_DELAY_MS): testele vad ca nimic altceva nu asteapta dupa snapshot
+        SnapshotFile(const std::string& room_name, const int delay_ms)
+            : name(room_name), path(snapshot_path(room_name)), tmp(path + ".tmp") {
+            if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) fail("nu pot crea fisierul temporar");
+        }
 
-    const std::string filename = snapshot_path(room.name);
-    const std::string tmpname = filename + ".tmp";
+        void write(const std::string_view data) {
+            if (!ok) return;
+            sum = SnapshotManager::checksum(data, sum);
+            if (!fsutil::write_all(fd, data.data(), data.size())) fail("scriere esuata");
+        }
 
-    const int fd = ::open(tmpname.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        fprintf(stderr, "Snapshot '%s': nu pot crea fisierul temporar: %s\n", room.name.c_str(), strerror(errno));
-        return false;
-    }
+        bool commit() {
+            const uint64_t total = sum;
+            write({reinterpret_cast<const char*>(&total), sizeof(total)});
+            if (ok && !fsutil::sync_fd(fd)) fail("fdatasync a esuat");
+            if (fd >= 0 && ::close(fd) != 0 && ok) fail("close esuat");
+            // rename atomic, dar VALIDAT: daca esueaza, inregistrarile raman in RAM
+            if (ok && ::rename(tmp.c_str(), path.c_str()) != 0) fail("rename esuat");
+            if (ok) fsutil::sync_dir();
+            else if (fd >= 0) ::unlink(tmp.c_str());
+            return ok;
+        }
 
-    // scriere in buffer cu flush periodic: putine syscall-uri, fara tampon
-    // de marimea intregii camere in memorie
-    std::string buf;
-    buf.reserve(1 << 16);
-    bool ok = true;
-    uint64_t sum = checksum({});
-    const auto flush_buf = [&]() {
-        if (!ok || buf.empty()) return;
-        sum = checksum(buf, sum);
-        if (!fsutil::write_all(fd, buf.data(), buf.size())) {
-            fprintf(stderr, "Snapshot '%s': scriere esuata: %s\n", room.name.c_str(), strerror(errno));
+    private:
+        std::string name, path, tmp;
+        int fd = -1;
+        uint64_t sum = SnapshotManager::checksum({});
+        bool ok = true;
+
+        void fail(const char* what) {
+            fprintf(stderr, "Snapshot '%s': %s: %s\n", name.c_str(), what, strerror(errno));
             ok = false;
         }
+    };
+
+    // tot formatul v3, in afara de suma finala; feed(date, lungime)
+    template <typename Feed>
+    void encode(const Room& room, const uint64_t watermark, const Feed& feed) {
+        const auto number = [&](const auto v) { feed(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        const auto text = [&](const std::string& v) {
+            number(static_cast<uint64_t>(v.size()));
+            feed(v.data(), v.size());
+        };
+
+        std::string header(SNAPSHOT_MAGIC);
+        header.append(reinterpret_cast<const char*>(&SNAPSHOT_VERSION), sizeof(SNAPSHOT_VERSION));
+        for (const uint64_t v : {room.logged.segment, room.logged.offset, watermark, room.cold.generation,
+                                 uint64_t{room.keys.size()}, uint64_t{room.cold.index.size()},
+                                 uint64_t{room.tombstones.size()}}) {
+            header.append(reinterpret_cast<const char*>(&v), sizeof(v));
+        }
+        feed(header.data(), header.size());
+        number(SnapshotManager::checksum(header));
+        for (const auto& [key, rec] : room.keys) {
+            text(key);
+            text(rec->value);
+            number(rec->expire_at);
+            number(rec->timestamp_ms);
+            number(rec->node_id);
+        }
+        for (const auto& [key, ref] : room.cold.index) {
+            text(key);
+            number(ref.off);
+            number(ref.len);
+        }
+        for (const auto& [key, v] : room.tombstones) {
+            text(key);
+            number(v.ts);
+            number(v.node);
+        }
+    }
+} // namespace
+
+std::string SnapshotManager::image(const Room& room, const uint64_t watermark) {
+    std::string out;
+    out.reserve(room.bytes); // costul estimat e peste ce ocupa inregistrarile in fisier
+    encode(room, watermark, [&](const char* data, const size_t n) { out.append(data, n); });
+    return out;
+}
+
+bool SnapshotManager::write_image(const std::string& room_name, const std::string& image, const int cold_fd,
+                                  const int delay_ms) {
+    if (cold_fd >= 0 && !fsutil::sync_fd(cold_fd)) return false;
+    SnapshotFile file(room_name, delay_ms);
+    file.write(image);
+    return file.commit();
+}
+
+bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, const uint64_t watermark,
+                                     const int delay_ms) {
+    SnapshotFile file(room.name, delay_ms);
+    // in bucati: putine syscall-uri, fara tampon de marimea intregii camere in memorie
+    std::string buf;
+    encode(room, watermark, [&](const char* data, const size_t n) {
+        buf.append(data, n);
+        if (buf.size() < (1 << 16)) return;
+        file.write(buf);
         buf.clear();
-    };
-    const auto feed = [&](const void* p, const size_t n) {
-        buf.append(static_cast<const char*>(p), n);
-        if (buf.size() >= (1 << 16)) flush_buf();
-    };
-
-    const auto number = [&](const auto v) { feed(&v, sizeof(v)); };
-    const auto text = [&](const std::string& v) {
-        number(static_cast<uint64_t>(v.size()));
-        feed(v.data(), v.size());
-    };
-
-    feed(SNAPSHOT_MAGIC.data(), SNAPSHOT_MAGIC.size());
-    number(SNAPSHOT_VERSION);
-    for (const uint64_t v : {room.logged.segment, room.logged.offset, watermark, room.cold.generation,
-                             uint64_t{room.keys.size()}, uint64_t{room.cold.index.size()},
-                             uint64_t{room.tombstones.size()}}) {
-        number(v);
-    }
-    number(checksum(buf));
-    for (const auto& [key, rec] : room.keys) {
-        text(key);
-        text(rec->value);
-        number(rec->expire_at);
-        number(rec->timestamp_ms);
-        number(rec->node_id);
-        if (!ok) break;
-    }
-    for (const auto& [key, ref] : room.cold.index) {
-        text(key);
-        number(ref.off);
-        number(ref.len);
-        if (!ok) break;
-    }
-    for (const auto& [key, v] : room.tombstones) {
-        text(key);
-        number(v.ts);
-        number(v.node);
-        if (!ok) break;
-    }
-    flush_buf();
-    number(sum);
-    flush_buf();
-
-    if (!ok || !fsutil::sync_fd(fd)) {
-        if (ok) fprintf(stderr, "Snapshot '%s': fdatasync a esuat: %s\n", room.name.c_str(), strerror(errno));
-        ::close(fd);
-        ::unlink(tmpname.c_str());
-        return false;
-    }
-    if (::close(fd) != 0) {
-        fprintf(stderr, "Snapshot '%s': close esuat: %s\n", room.name.c_str(), strerror(errno));
-        ::unlink(tmpname.c_str());
-        return false;
-    }
-
-    // rename atomic, dar VALIDAT: daca esueaza, inregistrarile raman in RAM
-    // (vechiul cod le elibera indiferent de rezultatul redenumirii)
-    if (::rename(tmpname.c_str(), filename.c_str()) != 0) {
-        fprintf(stderr, "Snapshot '%s': rename esuat: %s\n", room.name.c_str(), strerror(errno));
-        ::unlink(tmpname.c_str());
-        return false;
-    }
-    fsutil::sync_dir();
+    });
+    file.write(buf);
+    if (!file.commit()) return false;
 
     destroy_all_records(room.keys, pool);
     return true;

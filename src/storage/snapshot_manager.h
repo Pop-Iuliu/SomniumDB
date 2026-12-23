@@ -39,9 +39,11 @@ public:
     // Doar suma headerului e verificata aici; restul, la incarcarea camerei
     static std::vector<std::pair<std::string, LogPosition>> list();
 
-    // sterge snapshot-ul unei camere a carei stare traieste in RAM si in AOF;
-    // false = exista si nu a putut fi sters
-    static bool discard(const std::string& room_name);
+    // PER-10: checkpoint-ul unei camere active, in doi pasi. image: starea camerei in memorie,
+    // sub lock-ul ei (thread-ul de comenzi); write_image: pe alt thread, valorile cold pe disc
+    // (cold_fd, -1 = niciuna), apoi snapshot-ul. false = snapshot-ul vechi ramane.
+    static std::string image(const Room& room, uint64_t watermark);
+    static bool write_image(const std::string& room_name, const std::string& image, int cold_fd, int delay_ms);
 
     // true = snapshot validat (write+fsync+close+rename) si inregistrarile
     // eliberate. false = persistenta a esuat: inregistrarile raman in RAM.

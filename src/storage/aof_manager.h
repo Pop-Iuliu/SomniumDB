@@ -35,7 +35,7 @@ struct AofRecord {
 // Formate vechi, doar in appendonly.aof (segmentul 0):
 //   v3: ["SOMNIUM-AOF", "3"], cu aceleasi inregistrari; se citeste ca atare
 //   v2: [room, CMD, args...] (fara meta; vechiul format cu prefix de camera)
-//   v1: [CMD, args...]       (fara camera -> se redate in "default"); v1 si v2 se rescriu la pornire
+//   v1: [CMD, args...]       (fara camera -> se redate in "default"); dupa v1 si v2 urmeaza un checkpoint la pornire
 class AOFManager {
 public:
     // Politica de durabilitate (SOMNIUM_AOF_SYNC):
@@ -53,8 +53,8 @@ public:
     // Reda istoricul prin callback: baza cea mai noua, apoi segmentele de dupa ea.
     // Coada incompleta a ultimului segment (crash in mijlocul unei comenzi) e trunchiata
     // la ultimul offset valid. Oriunde altundeva e coruptie, ca orice inregistrare
-    // invalida: starea redata pana acolo se rescrie (needs_rewrite()), iar fisierele
-    // neredate raman ca .corrupt.<ts> doar daca rescrierea reuseste. Un fisier care nu
+    // invalida: starea redata pana acolo se salveaza in snapshot-uri (needs_checkpoint()), iar
+    // fisierele neredate raman ca .corrupt.<ts> doar daca reuseste. Un fisier care nu
     // poate fi citit sau un segment lipsa opresc procesul, cu toate fisierele neatinse.
     // Intoarce cel mai mare ceas din headere (0 = niciunul).
     // Callback-ul primeste si capatul inregistrarii in jurnal; pentru cele dintr-o baza, kInBase.
@@ -62,8 +62,8 @@ public:
     // inaintea lui e vechi si opreste procesul; unul disparut continua numerotarea de dupa el,
     // altfel snapshot-urile ar parea ca acopera inregistrarile noi.
     uint64_t recover(const std::function<void(const AofRecord&, LogPosition)>& replay, uint64_t covered_segment);
-    // O baza tine starea de la crearea ei. Un snapshot v3 prezent e fie al unei camere adormite
-    // atunci (aceeasi stare), fie mai nou: cele active au fost sterse inainte. Deci orice pozitie
+    // O baza (scrisa de PER-6..9) tine starea de la crearea ei. Un snapshot v3 prezent e fie al
+    // unei camere adormite atunci (aceeasi stare), fie mai nou: cele active erau sterse. Deci orice pozitie
     // salvata acopera baza, iar {} (v1, v2) nu.
     static constexpr LogPosition kInBase{0, 1};
 
@@ -100,36 +100,32 @@ public:
         return ok;
     }
 
-    // Rescriere: start_rewrite trece pe segmentul n+1, starea curenta se scrie intr-un
-    // fisier temporar, iar commit_rewrite il publica atomic ca baza n si sterge ce
-    // inlocuieste ea (vezi drop_replaced). Un esec in orice punct lasa toate segmentele in uz.
-    bool start_rewrite(uint64_t clock);
-    bool append_rewrite(const AofRecord& rec);
-    bool commit_rewrite();
-    void abort_rewrite();
-
-    // rescrierea in fundal (S14): copilul fork-ului scrie direct in fd-ul temporar
-    // (fara mutexul de aici, pe care il putea tine alt thread la fork)
-    int rewrite_fd() const { return rewrite_fd_; }
-    static std::string encode_record(const AofRecord& rec);
-    // aceeasi inregistrare, adaugata la capatul lui `out` (fara copii intermediare)
+    // PER-10: un checkpoint incepe cu un segment nou, deci tot ce e in cele vechi intra in
+    // snapshot-urile de dupa. Orice incercare reia numaratoarea de la checkpoint_due().
+    bool rotate(uint64_t clock);
+    // toate camerele sunt salvate, in `bytes` octeti
+    void checkpointed(uint64_t bytes);
+    // o inregistrare, adaugata la capatul lui `out` (fara copii intermediare)
     static void encode(std::string& out, const std::string& room, const std::vector<std::string>& args,
                        long long expire_at, uint64_t timestamp_ms, uint32_t node_id);
-    // true daca s-a redat un format vechi (v1/v2) sau un fisier corupt: necesita reserializare
-    bool needs_rewrite() const { return needs_rewrite_; }
+    // true daca s-a redat un format vechi (v1/v2) sau un fisier corupt: starea trebuie salvata toata
+    bool needs_checkpoint() const { return needs_checkpoint_; }
 
-    // rescriere automata: jurnalul s-a dublat fata de dimensiunea de dupa ultima
-    // rescriere si a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES (implicit 64 MB).
-    // Fiecare incercare reseteaza baza, deci un esec nu se reia la fiecare comanda.
-    bool rewrite_due() const {
-        return total_bytes() >= rewrite_min_ && total_bytes() >= 2 * base_size_;
+    // checkpoint automat: jurnalul de la ultima incercare a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES
+    // (implicit 64 MB) si de marimea ultimului checkpoint, deci scrisul in plus e cel mult dublu
+    bool checkpoint_due() const {
+        return since_checkpoint_ >= rewrite_min_ && since_checkpoint_ >= checkpoint_bytes_;
     }
 
     // PER-9: cel mai vechi segment de care un peer mai are nevoie (UINT64_MAX = niciunul), scris
     // de replicator. 0 la pornire, cat pozitiile peer-ilor nu sunt inca citite
     std::atomic<uint64_t> peers_need;
-    // sterge segmentele pastrate pe care toti peer-ii le-au primit intre timp
-    void release_segments();
+    // PER-10: sterge, de la cel mai vechi, segmentele de dinaintea lui `uncovered` (tot ce tin e in
+    // snapshot-uri) si pe cele inlocuite de o baza, in afara celor pe care le mai asteapta un peer
+    // (pana la backlog_). Dupa un jurnal corupt sau vechi, doar daca totul e acoperit.
+    void release_segments(uint64_t uncovered);
+    // un peer a primit intre timp segmente pastrate pentru el
+    bool release_due() const { return oldest_kept_ < peers_need.load(std::memory_order_relaxed); }
 
     bool healthy() const { return healthy_; }
     SyncPolicy policy() const { return sync_policy_; }
@@ -137,7 +133,6 @@ public:
 
 private:
     int fd_ = -1;          // segmentul curent; -1 = de deschis la urmatorul flush
-    int rewrite_fd_ = -1;  // appendonly.aof.tmp, doar in timpul rescrierii
     uint64_t segment_ = 0; // ultimul segment de pe disc; 0 = doar appendonly.aof sau nimic
     bool opened_ = false;  // segment_ e creat de acest proces (altfel urmeaza segment_ + 1)
     uint64_t clock_ = 0;   // headerul primului segment, daca se creeaza abia la o reincercare
@@ -158,11 +153,12 @@ private:
     std::atomic<bool> healthy_{true}; // citit fara mutex de thread-ul de comenzi
     bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
     bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
-    bool needs_rewrite_ = false;
-    std::vector<std::string> corrupt_; // fisierele neredate de recovery: commit_rewrite le pastreaza
+    bool needs_checkpoint_ = false;
+    std::vector<std::string> corrupt_; // fisierele neredate de recovery: release_segments le pastreaza
     std::atomic<uint64_t> size_{0}; // octetii buni ai segmentului curent
-    uint64_t closed_bytes_ = 0;     // baza si segmentele inchise
-    uint64_t base_size_ = 0;        // totalul dupa ultima rescriere (sau la pornire)
+    uint64_t closed_bytes_ = 0;     // fisierele de dinaintea segmentului curent
+    uint64_t since_checkpoint_ = 0; // octeti de la ultima incercare de checkpoint
+    uint64_t checkpoint_bytes_ = 0; // marimea ultimului checkpoint reusit
     uint64_t rewrite_min_; // SOMNIUM_AOF_REWRITE_MIN_BYTES
     uint64_t backlog_;     // SOMNIUM_REPL_BACKLOG_BYTES
 
@@ -178,11 +174,8 @@ private:
     void bump_generation_locked();
     void sync_worker();
     void stop_sync_worker();
-    void abort_locked(); // elibereaza rewrite_fd_ + tmp; presupune mutex_ prins
     bool open_locked();  // deschide fd_; presupune mutex_ prins
     bool next_segment_locked(uint64_t clock); // presupune mutex_ prins
-    // sterge ce a inlocuit baza, in afara segmentelor pe care le mai asteapta un peer (pana la backlog_)
-    void drop_replaced(const std::vector<AofFile>& stale);
     uint64_t oldest_kept_ = UINT64_MAX; // primul segment pastrat pentru un peer; UINT64_MAX = niciunul
     void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };
