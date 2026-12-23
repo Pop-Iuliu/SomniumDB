@@ -38,6 +38,7 @@ struct Config {
     // persistenta
     AofSync aof_sync = AofSync::Everysec;         // SOMNIUM_AOF_SYNC
     uint64_t aof_rewrite_min_bytes = 64ull << 20; // SOMNIUM_AOF_REWRITE_MIN_BYTES
+    uint64_t repl_backlog_bytes = 256ull << 20;   // SOMNIUM_REPL_BACKLOG_BYTES
     long long aof_sync_interval_ms = 1000;        // SOMNIUM_AOF_SYNC_INTERVAL_MS, 1..60000
     int aof_sync_delay_ms = 0;                    // SOMNIUM_AOF_SYNC_DELAY_MS (teste), 0..60000
     int snapshot_delay_ms = 0;                    // SOMNIUM_SNAPSHOT_DELAY_MS (teste), 0..60000

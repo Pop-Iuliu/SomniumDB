@@ -6,9 +6,11 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <openssl/ssl.h>
 #include "../config.h"
+#include "../core/record.h"
 #include "aof_files.h"
 
 // S10 "koreish": replicare CRDT in caravane. Thread-uri proprii (I/O-ul de retea
@@ -20,8 +22,11 @@
 // protocol de ordonare. Inregistrarile primite de la alti noduri poarta nodul
 // lor in meta si nu se mai trimit mai departe (nimic nu se intoarce in ecou).
 // Pozitia (fisier, offset) avanseaza doar pana la ultima inregistrare confirmata.
-// Un segment terminat duce la urmatorul, deci o rescriere (PER-6) nu retrimite
-// nimic unui peer la zi; daca segmentul lui a disparut, reia de la baza cea mai noua.
+// Un segment terminat duce la urmatorul, deci o rescriere (PER-6) nu retrimite nimic, iar
+// segmentele de care un peer mai are nevoie se pastreaza pana la SOMNIUM_REPL_BACKLOG_BYTES.
+// PER-9: un peer nou, sau al carui segment a disparut, primeste intai camerele din snapshot-uri
+// (cu cheile cold si tombstone-urile), apoi jurnalul de la cel mai vechi fisier ramas. Fisierul
+// acela se fixeaza primul, deci orice scriere e intr-un snapshot sau in jurnalul de dupa el.
 //
 // Se replica scrierile (SET, MSET, CRDTMERGE; EXPIRE/PERSIST se logheaza ca SET
 // versionat) si stergerile (DEL, CRDTDEL ca CRDTDEL). Dupa un batch care a ajuns
@@ -37,8 +42,9 @@ class Replicator {
 public:
     // din cfg: SOMNIUM_NODE_ID, SOMNIUM_PASSWORD si SOMNIUM_PEERS; frontier e
     // versiunea pana la care toate scrierile locale sunt deja in AOF (Database);
+    // needed e segmentul cel mai vechi pe care il mai citim (AOFManager::peers_need);
     // tls e contextul serverului (SEC-16), nullptr = replicare in text clar
-    Replicator(const std::atomic<uint64_t>& frontier, const Config& cfg, SSL_CTX* tls);
+    Replicator(const std::atomic<uint64_t>& frontier, std::atomic<uint64_t>& needed, const Config& cfg, SSL_CTX* tls);
     ~Replicator();
 
     void start(); // nu face nimic fara peers
@@ -51,10 +57,10 @@ private:
         int fd = -1;
         SSL* ssl = nullptr; // SEC-16: sesiunea TLS peste fd, cand clusterul are TLS
         std::optional<AofFile> file; // nullopt: de la inceputul jurnalului
-        // ponytail: fd-ul tine pe disc cel mult un segment sters, pana il termina peer-ul;
-        // retentia pentru peer-i opriti e PER-9
-        int log = -1;
+        int log = -1; // tine pe disc cel mult un fisier sters, pana il termina peer-ul
         uint64_t offset = 0;
+        std::vector<std::string> unsent; // resincronizare: camerele inca netrimise din snapshot
+        std::unordered_map<std::string, LogPosition> sent; // cele trimise, si pana unde acopera jurnalul
         std::string room; // camera selectata pe conexiune ("" = necunoscuta)
         std::deque<double> intervals; // ultimele intervale intre heartbeat-uri (ms)
         long long last_beat_ms = 0;
@@ -65,18 +71,24 @@ private:
     std::string password_; // SOMNIUM_PASSWORD, aceeasi pe toate nodurile
     SSL_CTX* tls_; // certificatul clusterului, acelasi pe toate nodurile
     const std::atomic<uint64_t>& frontier_;
+    std::atomic<uint64_t>& needed_;
     std::vector<Peer> peers_;
+    std::vector<std::atomic<uint64_t>> needs_; // per peer; needed_ e minimul lor
     std::atomic<bool> running_{false};
     std::vector<std::thread> workers_;
 
-    static bool open_log(Peer& peer); // deschide fisierul pozitiei, daca nu e deschis
-    static void move_to(Peer& peer, std::optional<AofFile> file); // la inceputul altui fisier
+    bool open_log(Peer& peer); // deschide fisierul pozitiei, daca nu e deschis
+    static void move_to(Peer& peer, AofFile file); // la inceputul altui fisier
+    bool resync(Peer& peer); // de la inceput: snapshot-urile, apoi jurnalul ramas
+    bool ship_room(Peer& peer); // o camera din peer.unsent; true = peer-ul a raspuns
     bool ship(Peer& peer); // true = peer-ul a raspuns (heartbeat)
     bool secure(Peer& peer);
     bool authenticate(Peer& peer);
     static void disconnect(Peer& peer);
     void beat(Peer& peer);
-    static void publish(const Peer& peer);
+    void publish(const Peer& peer);
+    // ROOM, apoi comenzile, doar daca e acceptat; false = conexiune pierduta
+    bool deliver_to(Peer& peer, const std::string& room, const std::string& out, size_t expected, size_t* acked);
     bool deliver(Peer& peer, const std::string& out, size_t expected, size_t* acked);
     static void save(const Peer& peer);
 };
