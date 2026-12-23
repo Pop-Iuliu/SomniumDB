@@ -5,7 +5,7 @@ build-tsan/
 cmake-build-*/
 .idea/
 *.bin
-appendonly.aof
+appendonly.*
 dump.json
 AGENTS.md
 __pycache__/

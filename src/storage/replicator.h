@@ -3,11 +3,13 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 #include <openssl/ssl.h>
 #include "../config.h"
+#include "aof_files.h"
 
 // S10 "koreish": replicare CRDT in caravane. Thread-uri proprii (I/O-ul de retea
 // nu are voie sa intarzie fsync-ul AOF din watchdog) citeste AOF-ul local de la
@@ -17,9 +19,9 @@
 // CRDTMERGE e comutativ si idempotent, deci livrarea at-least-once ajunge: fara
 // protocol de ordonare. Inregistrarile primite de la alti noduri poarta nodul
 // lor in meta si nu se mai trimit mai departe (nimic nu se intoarce in ecou).
-// Offsetul avanseaza doar pana la ultima inregistrare confirmata si se salveaza
-// impreuna cu inode-ul AOF-ului: o rescriere (S8) creeaza alt fisier, iar
-// atunci retrimitem de la inceput.
+// Pozitia (fisier, offset) avanseaza doar pana la ultima inregistrare confirmata.
+// Un segment terminat duce la urmatorul, deci o rescriere (PER-6) nu retrimite
+// nimic unui peer la zi; daca segmentul lui a disparut, reia de la baza cea mai noua.
 //
 // Se replica scrierile (SET, MSET, CRDTMERGE; EXPIRE/PERSIST se logheaza ca SET
 // versionat) si stergerile (DEL, CRDTDEL ca CRDTDEL). Dupa un batch care a ajuns
@@ -45,15 +47,18 @@ private:
     struct Peer {
         std::string host;
         std::string port;
-        std::string state_file; // "inode offset", ca restartul sa reia de unde a ramas
+        std::string state_file; // "fisier offset", ca restartul sa reia de unde a ramas
         int fd = -1;
         SSL* ssl = nullptr; // SEC-16: sesiunea TLS peste fd, cand clusterul are TLS
-        uint64_t inode = 0;
+        std::optional<AofFile> file; // nullopt: de la inceputul jurnalului
+        // ponytail: fd-ul tine pe disc cel mult un segment sters, pana il termina peer-ul;
+        // retentia pentru peer-i opriti e PER-9
+        int log = -1;
         uint64_t offset = 0;
         std::string room; // camera selectata pe conexiune ("" = necunoscuta)
         std::deque<double> intervals; // ultimele intervale intre heartbeat-uri (ms)
         long long last_beat_ms = 0;
-        uint64_t lag = 0; // octeti din AOF inca neconfirmati
+        uint64_t lag = 0; // octeti din jurnal inca neconfirmati
     };
 
     uint32_t node_id_;
@@ -64,6 +69,8 @@ private:
     std::atomic<bool> running_{false};
     std::vector<std::thread> workers_;
 
+    static bool open_log(Peer& peer); // deschide fisierul pozitiei, daca nu e deschis
+    static void move_to(Peer& peer, std::optional<AofFile> file); // la inceputul altui fisier
     bool ship(Peer& peer); // true = peer-ul a raspuns (heartbeat)
     bool secure(Peer& peer);
     bool authenticate(Peer& peer);

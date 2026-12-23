@@ -16,21 +16,28 @@ raporteaza 0 sters.
 PER-4: recovery-ul nu strica si nu citeste gresit AOF-ul. Un AOF care exista dar
 nu poate fi deschis sau citit, si o rescriere de la pornire care esueaza, opresc
 pornirea si lasa fisierul neatins. Cel mai mare MSET acceptat supravietuieste
-restartului. Un AOF redeschis isi stie dimensiunea, deci coada copiata de
-rescriere e chiar coada.
+restartului. Un segment care nu se poate crea la pornire se creeaza la prima
+scriere de dupa, iar rescrierea pastreaza tot.
 
 PER-5: un ROOM refuzat de peer opreste batch-ul de replicare. Scrierile unei
 camere pleaca doar dupa +OK la ROOM-ul ei, deci nu cad in camera selectata
 inainte, iar frontiera pleaca doar cu tot batch-ul confirmat, deci reincercarea
 nu e respinsa ca prea veche.
+
+PER-6: AOF-ul e un sir de segmente. appendonly.aof din versiunile vechi e segmentul 0.
+Un crash intre rotatie, redenumirea bazei si stergeri nu pierde si nu invie nimic.
+O coada rupta e acceptata doar in ultimul segment, un segment lipsa refuza pornirea,
+iar versiunile noi raman peste ceasul din header. Un peer la zi nu primeste nimic
+din nou dupa o rescriere.
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import time
 
-from common import Client, Server, report, resp_cmd, run_with_retry, wait_until
+from common import AOF_V4, aof_paths, Client, Server, report, resp_cmd, run_with_retry, wait_until
 
 # peer-ul nu raspunde niciodata: watermark-ul ramane 0, tombstone-urile raman
 ENV = {"SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": "1", "SOMNIUM_PEERS": "127.0.0.1:1"}
@@ -165,7 +172,7 @@ def sec_cold_read_error(check):
         srv.cleanup()
 
 
-AOF_HDR = b"*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n"
+AOF_V3 = b"*2\r\n$11\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n"
 ROOT = os.geteuid() == 0  # root ignora permisiunile: acele cazuri nu se pot provoca
 
 
@@ -192,7 +199,7 @@ def sec_unreadable_aof(check):
         check("PER-4: eroare de citire -> AOF-ul ramane", os.path.isdir(aof))
         os.rmdir(aof)
         if not ROOT:
-            data = AOF_HDR + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1")
+            data = AOF_V3 + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1")
             with open(aof, "wb") as f:
                 f.write(data)
             os.chmod(aof, 0)
@@ -208,7 +215,7 @@ def sec_startup_rewrite_fails(check):
     srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
     aof = os.path.join(srv.workdir, "appendonly.aof")
     try:
-        data = AOF_HDR + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1") + b"XXXX\r\n"
+        data = AOF_V3 + resp_cmd("default", "SET", "k", "v", "SOMNIUM-META", "0", "1", "1") + b"XXXX\r\n"
         with open(aof, "wb") as f:
             f.write(data)
         os.mkdir(aof + ".tmp")  # rescrierea nu isi poate crea fisierul temporar
@@ -245,11 +252,10 @@ def sec_biggest_mset(check):
 
 def sec_reopened_aof_size(check):
     if ROOT:
-        print("SKIP PER-4: AOF read-only la pornire (root ignora permisiunile)")
+        print("SKIP PER-4: director read-only la pornire (root ignora permisiunile)")
         return
     # 2 chei pe camera: tot setul mare sta in cold storage, deci rescrierea dureaza
     srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_MAX_KEYS": "2"}, keep_dir_on_retry=True)
-    aof = os.path.join(srv.workdir, "appendonly.aof")
     try:
         srv.start()
         c = Client(srv)
@@ -258,12 +264,12 @@ def sec_reopened_aof_size(check):
         c.s.sendall(b"".join(cmds))
         check("PER-4: set mare incarcat", all(c.read_reply() == ("ok", "OK") for _ in cmds))
         srv.stop()
-        os.chmod(aof, 0o400)
+        os.chmod(srv.workdir, 0o500)
         srv.start()
         c = Client(srv)
-        check("PER-4: AOF read-only -> scrieri refuzate", c.cmd("SET", "k2", "v2")[0] == "err")
-        os.chmod(aof, 0o600)
-        check("PER-4: AOF redeschis", c.cmd("SET", "k2", "v2") == ("ok", "OK"))
+        check("PER-4: segmentul nou nu se poate crea -> scrieri refuzate", c.cmd("SET", "k2", "v2")[0] == "err")
+        os.chmod(srv.workdir, 0o700)
+        check("PER-4: segmentul se creeaza la prima scriere dupa", c.cmd("SET", "k2", "v2") == ("ok", "OK"))
         c.cmd("REWRITEAOF")
         c.cmd("SET", "k3", "v3")  # ajunge in coada copiata dupa instantaneu
         check("PER-4: rescrierea era in curs", rewriting(c))
@@ -274,6 +280,7 @@ def sec_reopened_aof_size(check):
         check("PER-4: dupa rescriere si restart, toate cheile",
               got == [("bulk", b"v" * 100), ("bulk", b"v2"), ("bulk", b"v3")], got)
     finally:
+        os.chmod(srv.workdir, 0o700)
         srv.cleanup()
 
 
@@ -304,6 +311,187 @@ def sec_room_refused(check):
         b.cleanup()
 
 
+def names(srv):
+    return [os.path.basename(p) for p in aof_paths(srv.workdir)]
+
+
+def v4(clock, *records):
+    return AOF_V4 + b"$%d\r\n%d\r\n" % (len(str(clock)), clock) + b"".join(
+        resp_cmd("default", *r, "SOMNIUM-META", "0", "1", "1") for r in records)
+
+
+def plant(srv, **files):
+    """seg1=..., base1=... -> appendonly.1.aof, appendonly.1.base.aof"""
+    for name, data in files.items():
+        n = name.lstrip("segba")
+        with open(os.path.join(srv.workdir, f"appendonly.{n}{'.base' if name[0] == 'b' else ''}.aof"), "wb") as f:
+            f.write(data)
+
+
+def sec_upgrade(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        with open(os.path.join(srv.workdir, "appendonly.aof"), "wb") as f:
+            f.write(AOF_V3 + resp_cmd("default", "SET", "old", "1", "SOMNIUM-META", "0", "1", "1"))
+        srv.start()
+        c = Client(srv)
+        check("PER-6: cheile din appendonly.aof se citesc", c.cmd("GET", "old") == ("bulk", b"1"))
+        c.cmd("SET", "new", "2")
+        check("PER-6: scrierile noi merg in segmentul 1", names(srv) == ["appendonly.aof", "appendonly.1.aof"], names(srv))
+        kill_restart(srv)
+        c = Client(srv)
+        both = ("array", [("bulk", b"1"), ("bulk", b"2")])
+        check("PER-6: segmentul 0 si cel nou, dupa SIGKILL", c.cmd("MGET", "old", "new") == both)
+        rewrite(c)
+        check("PER-6: baza inlocuieste tot ce e inaintea ei",
+              names(srv) == ["appendonly.2.base.aof", "appendonly.3.aof"], names(srv))
+        kill_restart(srv)
+        check("PER-6: starea din baza, dupa SIGKILL", Client(srv).cmd("MGET", "old", "new") == both)
+    finally:
+        srv.cleanup()
+
+
+def sec_rewrite_crash_points(check):
+    # starile de pe disc dupa un SIGKILL in fiecare punct al rescrierii, refacute din fisierele reale
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    saved = os.path.join(srv.workdir, "saved")
+    try:
+        srv.start()
+        c = Client(srv)
+        c.cmd("MSET", "kept", "1", "gone", "1")
+        kill_restart(srv)  # SET si DEL in segmente diferite: segmentul 1 singur ar invia cheia
+        c = Client(srv)
+        c.cmd("DEL", "gone")
+        os.mkdir(saved)
+        for path in aof_paths(srv.workdir):
+            shutil.copy(path, saved)
+        rewrite(c)
+        c.cmd("SET", "after", "1")
+        srv.proc.kill()
+        srv.proc.communicate()
+        check("PER-6: fisierele dupa rescriere", names(srv) == ["appendonly.2.base.aof", "appendonly.3.aof"], names(srv))
+        for path in aof_paths(srv.workdir):
+            shutil.copy(path, saved)
+
+        seg1, seg2, base2, seg3 = [os.path.basename(p) for p in aof_paths(saved)]
+        for what, files in (("dupa rotatie, fara baza", (seg1, seg2, seg3)),
+                            ("baza redenumita, nimic sters", (seg1, seg2, base2, seg3)),
+                            ("sters doar primul segment", (seg2, base2, seg3)),
+                            ("sters doar al doilea segment", (seg1, base2, seg3))):
+            for path in aof_paths(srv.workdir):
+                os.unlink(path)
+            for name in files:
+                shutil.copy(os.path.join(saved, name), srv.workdir)
+            srv.wait_port_free()
+            srv.start()
+            got = Client(srv).cmd("MGET", "kept", "gone", "after")
+            check(f"PER-6: crash {what}: nimic pierdut, nimic inviat",
+                  got == ("array", [("bulk", b"1"), ("nil", None), ("bulk", b"1")]), got)
+            if base2 in files:
+                check(f"PER-6: crash {what}: pornirea termina stergerile",
+                      names(srv) == [base2, seg3, "appendonly.4.aof"], names(srv))
+            srv.proc.kill()
+            srv.proc.communicate()
+    finally:
+        srv.cleanup()
+
+
+def sec_segment_rules(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        for what, files in (("in mijloc", {"seg1": v4(1), "seg3": v4(1)}),
+                            ("dupa baza", {"base1": v4(1), "seg3": v4(1)}),
+                            ("la inceput", {"seg2": v4(1)}),
+                            ("dupa baza, ultimul", {"base1": v4(1)})):
+            plant(srv, **files)
+            before = names(srv)
+            check(f"PER-6: segment lipsa {what} -> pornire refuzata", refused(srv))
+            check(f"PER-6: segment lipsa {what} -> fisierele raman", names(srv) == before, names(srv))
+            for path in aof_paths(srv.workdir):
+                os.unlink(path)
+
+        torn = resp_cmd("default", "SET", "torn", "1", "SOMNIUM-META", "0", "1", "1")[:-5]
+        plant(srv, seg1=v4(1, ("SET", "a", "1")), seg2=v4(1, ("SET", "b", "1")) + torn)
+        srv.start()
+        got = Client(srv).cmd("MGET", "a", "b", "torn")
+        check("PER-6: coada rupta in ultimul segment se taie",
+              got == ("array", [("bulk", b"1"), ("bulk", b"1"), ("nil", None)]), got)
+        check("PER-6: coada rupta in ultimul segment nu e coruptie",
+              not [f for f in os.listdir(srv.workdir) if ".corrupt" in f], os.listdir(srv.workdir))
+        srv.stop()
+        for path in aof_paths(srv.workdir):
+            os.unlink(path)
+
+        plant(srv, seg1=v4(1, ("SET", "a", "1")) + torn, seg2=v4(1, ("SET", "b", "1")))
+        srv.wait_port_free()
+        srv.start()
+        got = Client(srv).cmd("MGET", "a", "b")
+        check("PER-6: coada rupta in alt segment opreste redarea", got == ("array", [("bulk", b"1"), ("nil", None)]), got)
+        kept = [f for f in os.listdir(srv.workdir) if ".corrupt" in f]
+        check("PER-6: segmentele neredate raman pentru diagnostic", len(kept) == 2, os.listdir(srv.workdir))
+    finally:
+        srv.cleanup()
+
+
+def sec_header_clock(check):
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1"}, keep_dir_on_retry=True)
+    try:
+        now = int(time.time() * 1000)
+        plant(srv, seg1=v4((now + 300000) << 16))  # HLC: ms << 16
+        srv.start()
+        c = Client(srv)
+        c.cmd("SET", "k", "local")
+        r = c.cmd("CRDTMERGE", "k", "remote", str(now + 200000), "9")
+        check("PER-6: versiunile noi sunt peste ceasul din header", "Ignored" in r[1], r)
+    finally:
+        srv.cleanup()
+
+
+def sec_peer_after_rewrite(check):
+    def node(node_id, port, peer_port):
+        return Server(port=port, keep_dir_on_retry=True, env_extra={
+            "SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": str(node_id), "SOMNIUM_PEERS": f"127.0.0.1:{peer_port}"})
+
+    a, b = node(1, 6391, 6392), node(2, 6392, 6391)
+    offset = os.path.join(a.workdir, "replication_127.0.0.1_6392.offset")
+    try:
+        a.start()
+        b.start()
+        ca = Client(a)
+        ca.cmd("SET", "pre", "1")
+        check("PER-6: pregatire, B are cheia", wait_until(lambda: Client(b).cmd("GET", "pre") == ("bulk", b"1")))
+        time.sleep(1.2)  # pozitia se salveaza dupa confirmare
+
+        def wipe_b():  # B isi pierde datele: orice retrimitere ar aduce cheia inapoi
+            b.proc.kill()
+            b.proc.communicate()
+            for path in aof_paths(b.workdir):
+                os.unlink(path)
+            b.wait_port_free()
+            b.start()
+
+        wipe_b()
+        rewrite(ca)
+        ca.cmd("SET", "post", "1")
+        cb = Client(b)
+        check("PER-6: replicarea continua dupa rescriere",
+              wait_until(lambda: cb.cmd("GET", "post") == ("bulk", b"1"), timeout=15))
+        check("PER-6: un peer la zi nu primeste nimic din nou dupa rescriere", cb.cmd("GET", "pre")[0] == "nil")
+
+        a.stop()
+        with open(offset, "w") as f:
+            f.write("appendonly.1.aof 40\n")  # segment inlocuit de baza cat peer-ul era oprit
+        wipe_b()  # si frontiera lui A, sub care ar respinge cheia ca prea veche
+        cb = Client(b)
+        a.wait_port_free()
+        a.start()
+        check("PER-6: segmentul peer-ului a disparut -> reia de la baza",
+              wait_until(lambda: cb.cmd("GET", "pre") == ("bulk", b"1"), timeout=15))
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_tomb_cleared_on_replay, fails)
@@ -315,4 +503,9 @@ if __name__ == "__main__":
     run_with_retry(sec_biggest_mset, fails)
     run_with_retry(sec_reopened_aof_size, fails)
     run_with_retry(sec_room_refused, fails)
+    run_with_retry(sec_upgrade, fails)
+    run_with_retry(sec_rewrite_crash_points, fails)
+    run_with_retry(sec_segment_rules, fails)
+    run_with_retry(sec_header_clock, fails)
+    run_with_retry(sec_peer_after_rewrite, fails)
     report(fails, "persist")

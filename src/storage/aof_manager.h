@@ -24,15 +24,16 @@ struct AofRecord {
     uint32_t node_id = 1;
 };
 
-// Format AOF v3 ("SOMNIUM-AOF", versiune 3):
-//   *2\r\n$10\r\nSOMNIUM-AOF\r\n$1\r\n3\r\n   (header, o singura data, la inceput)
-//   [room, CMD, args..., "SOMNIUM-META", expire_at, timestamp_ms, node_id]
+// Jurnalul e un sir de segmente (aof_files.h). Fiecare incepe cu headerul v4:
+//   ["SOMNIUM-AOF", "4", ceasul HLC de la creare]
+// urmat de inregistrari [room, CMD, args..., "SOMNIUM-META", expire_at, timestamp_ms, node_id]
 // Numele camerei e intotdeauna primul token: o camera numita "SET" nu poate
 // fi confundata cu un marker de format (ghicirea per-inregistrare din vechiul
 // cod era ambigua exact in cazul asta).
-// Formate vechi, recunoscute la pornire si migrate explicit catre v3:
-//   v1: [CMD, args...]      (fara camera -> se redate in "default")
+// Formate vechi, doar in appendonly.aof (segmentul 0):
+//   v3: ["SOMNIUM-AOF", "3"], cu aceleasi inregistrari; se citeste ca atare
 //   v2: [room, CMD, args...] (fara meta; vechiul format cu prefix de camera)
+//   v1: [CMD, args...]       (fara camera -> se redate in "default"); v1 si v2 se rescriu la pornire
 class AOFManager {
 public:
     // Politica de durabilitate (SOMNIUM_AOF_SYNC):
@@ -47,20 +48,21 @@ public:
     explicit AOFManager(const Config& cfg);
     ~AOFManager();
 
-    // Reda istoricul prin callback, inregistrare cu inregistrare.
-    // Coada incompleta (crash in mijlocul unei comenzi) e trunchiata la
-    // ultimul offset valid, pastrand exact istoricul complet. Coruperea din
-    // mijloc NU se trunchiaza: starea redata se reserializeaza in v3
-    // (needs_rewrite()), iar fisierul vechi ramane ca .corrupt.<ts> doar daca
-    // rescrierea reuseste. Un AOF care exista dar nu poate fi deschis sau
-    // citit opreste procesul, neatins.
-    void recover(const std::function<void(const AofRecord&)>& replay);
+    // Reda istoricul prin callback: baza cea mai noua, apoi segmentele de dupa ea.
+    // Coada incompleta a ultimului segment (crash in mijlocul unei comenzi) e trunchiata
+    // la ultimul offset valid. Oriunde altundeva e coruptie, ca orice inregistrare
+    // invalida: starea redata pana acolo se rescrie (needs_rewrite()), iar fisierele
+    // neredate raman ca .corrupt.<ts> doar daca rescrierea reuseste. Un fisier care nu
+    // poate fi citit sau un segment lipsa opresc procesul, cu toate fisierele neatinse.
+    // Intoarce cel mai mare ceas din headere (0 = niciunul).
+    uint64_t recover(const std::function<void(const AofRecord&)>& replay);
 
-    // Deschide fd-ul de append; scrie headerul v3 doar daca fisierul e nou.
-    bool open_file();
+    // Deschide un segment nou la fiecare pornire: dupa o pana de curent, cel vechi se poate
+    // termina inaintea unei pozitii deja salvate, iar inregistrarile noi nu au voie sa o reia.
+    bool open_file(uint64_t clock);
 
     // Mutatia rezultata intra in bufferul de group commit; flush() o scrie in fisier.
-    // false = AOF-ul nu primeste scrieri (replay, inregistrare rupta) sau scrierea
+    // false = AOF-ul nu primeste scrieri (replay) sau scrierea
     // a esuat (lotul asteapta in pending_, vezi writable()).
     bool append(const std::string& room_name, const std::vector<std::string>& args,
                 long long expire_at, uint64_t timestamp_ms, uint32_t node_id);
@@ -77,43 +79,36 @@ public:
     // buclei lotul se reincearca o singura data: un pipeline de scrieri refuzate nu
     // il rescrie la fiecare comanda.
     bool writable() {
-        if (fd_ >= 0 && !torn_) return true;
+        if (fd_ >= 0) return true;
         if (retried_) return false;
         const bool ok = flush();
         retried_ = true;
         return ok;
     }
 
-    // Rescriere (si migrare v1/v2 -> v3): starea curenta se serializeaza intr-un
-    // fisier temporar si se substituie atomic celui vechi. Esuarea in orice punct
-    // lasa fisierul vechi in uz.
-    bool start_rewrite();
+    // Rescriere: start_rewrite trece pe segmentul n+1, starea curenta se scrie intr-un
+    // fisier temporar, iar commit_rewrite il publica atomic ca baza n si sterge ce
+    // inlocuieste ea. Un esec in orice punct lasa toate segmentele in uz.
+    bool start_rewrite(uint64_t clock);
     bool append_rewrite(const AofRecord& rec);
     bool commit_rewrite();
     void abort_rewrite();
 
     // rescrierea in fundal (S14): copilul fork-ului scrie direct in fd-ul temporar
-    // (fara mutexul de aici, pe care il putea tine alt thread la fork), iar
-    // parintele adauga apoi coada fisierului curent de la offsetul fork-ului
+    // (fara mutexul de aici, pe care il putea tine alt thread la fork)
     int rewrite_fd() const { return rewrite_fd_; }
-    uint64_t size() const { return size_.load(std::memory_order_relaxed); }
-    bool append_tail(uint64_t from);
     static std::string encode_record(const AofRecord& rec);
     // aceeasi inregistrare, adaugata la capatul lui `out` (fara copii intermediare)
     static void encode(std::string& out, const std::string& room, const std::vector<std::string>& args,
                        long long expire_at, uint64_t timestamp_ms, uint32_t node_id);
-    // true daca fisierul redat nu era v3 (sau era corupt): necesita reserializare
+    // true daca s-a redat un format vechi (v1/v2) sau un fisier corupt: necesita reserializare
     bool needs_rewrite() const { return needs_rewrite_; }
 
-    // rescriere automata: AOF-ul s-a dublat fata de dimensiunea de dupa ultima
+    // rescriere automata: jurnalul s-a dublat fata de dimensiunea de dupa ultima
     // rescriere si a trecut de SOMNIUM_AOF_REWRITE_MIN_BYTES (implicit 64 MB).
     // Fiecare incercare reseteaza baza, deci un esec nu se reia la fiecare comanda.
-    // Un AOF rupt refuza scrierile pana la o rescriere, iar dimensiunea lui nu mai
-    // creste: el se rescrie oricum, cel mult o incercare pe secunda.
     bool rewrite_due() const {
-        if (torn_ && std::chrono::steady_clock::now() >= torn_retry_at_) return true;
-        const uint64_t size = size_.load(std::memory_order_relaxed);
-        return size >= rewrite_min_ && size >= 2 * base_size_.load(std::memory_order_relaxed);
+        return total_bytes() >= rewrite_min_ && total_bytes() >= 2 * base_size_;
     }
 
     bool healthy() const { return healthy_; }
@@ -121,8 +116,11 @@ public:
     const char* policy_name() const;
 
 private:
-    int fd_ = -1;          // appendonly.aof
-    int rewrite_fd_ = -1;  // appendonly.aof.tmp, doar in timpul migrarii
+    int fd_ = -1;          // segmentul curent; -1 = de deschis la urmatorul flush
+    int rewrite_fd_ = -1;  // appendonly.aof.tmp, doar in timpul rescrierii
+    uint64_t segment_ = 0; // ultimul segment de pe disc; 0 = doar appendonly.aof sau nimic
+    bool opened_ = false;  // segment_ e creat de acest proces (altfel urmeaza segment_ + 1)
+    uint64_t clock_ = 0;   // headerul primului segment, daca se creeaza abia la o reincercare
     std::string pending_;  // inregistrari codate, inca nescrise (group commit)
     SyncPolicy sync_policy_;
     std::mutex mutex_;
@@ -138,19 +136,16 @@ private:
     int sync_delay_ms_; // SOMNIUM_AOF_SYNC_DELAY_MS: intarziere de test in fdatasync
     std::chrono::steady_clock::time_point next_attempt_{};
     std::atomic<bool> healthy_{true}; // citit fara mutex de thread-ul de comenzi
-    // o inregistrare partiala nu a putut fi taiata din fisier: append-ul ramane oprit
-    // pana cand o rescriere inlocuieste fisierul (altfel replay-ul ar pierde ce urmeaza)
-    bool torn_ = false;
     bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
     bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
-    std::chrono::steady_clock::time_point torn_retry_at_{}; // urmatoarea rescriere a unui AOF rupt
     bool needs_rewrite_ = false;
-    bool corrupt_ = false; // recovery-ul a gasit coruptie: commit_rewrite pastreaza fisierul vechi
-    std::atomic<uint64_t> size_{0};      // octetii fisierului curent
-    std::atomic<uint64_t> base_size_{0}; // dimensiunea dupa ultima rescriere (sau la pornire)
-    uint64_t last_tail_ = 0;             // coada copiata peste instantaneu, la ultima rescriere
+    std::vector<std::string> corrupt_; // fisierele neredate de recovery: commit_rewrite le pastreaza
+    std::atomic<uint64_t> size_{0}; // octetii buni ai segmentului curent
+    uint64_t closed_bytes_ = 0;     // baza si segmentele inchise
+    uint64_t base_size_ = 0;        // totalul dupa ultima rescriere (sau la pornire)
     uint64_t rewrite_min_; // SOMNIUM_AOF_REWRITE_MIN_BYTES
 
+    uint64_t total_bytes() const { return closed_bytes_ + size_.load(std::memory_order_relaxed); }
     void publish_sizes() const;
     void publish_sync_locked() const; // presupune mutex_ prins
     bool replaying_ = true;
@@ -163,6 +158,7 @@ private:
     void sync_worker();
     void stop_sync_worker();
     void abort_locked(); // elibereaza rewrite_fd_ + tmp; presupune mutex_ prins
-    bool open_locked();  // deschide fd_ (header v3 pe un fisier gol); presupune mutex_ prins
+    bool open_locked();  // deschide fd_; presupune mutex_ prins
+    bool next_segment_locked(uint64_t clock); // presupune mutex_ prins
     void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };

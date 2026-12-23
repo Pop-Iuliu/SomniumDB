@@ -9,7 +9,7 @@ dupa o rescriere a AOF-ului (S8); DEL se replica (S13).
 import os
 import time
 
-from common import Client, Server, report, run_with_retry, wait_until
+from common import Client, Server, read_aof, report, run_with_retry, wait_until
 
 ENV = {"SOMNIUM_NO_METRICS": "1"}
 PORT_A, PORT_B = 6391, 6392
@@ -21,8 +21,7 @@ def node(node_id, port, peer_port):
 
 
 def aof(srv):
-    with open(os.path.join(srv.workdir, "appendonly.aof"), "rb") as f:
-        return f.read()
+    return read_aof(srv.workdir)
 
 
 def sec_converge(check):

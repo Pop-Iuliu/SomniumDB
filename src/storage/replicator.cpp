@@ -22,7 +22,6 @@
 #include <unistd.h>
 
 namespace {
-    constexpr char kAofPath[] = "appendonly.aof";
     constexpr uint64_t kMaxBatchBytes = 4ull << 20;
     constexpr long long kTickMs = 500;
     constexpr long long kMaxBackoffMs = 30000;
@@ -85,7 +84,9 @@ Replicator::Replicator(const std::atomic<uint64_t>& frontier, const Config& cfg,
         peer.host = host;
         peer.port = port;
         peer.state_file = "replication_" + peer.host + "_" + peer.port + ".offset";
-        std::ifstream(peer.state_file) >> peer.inode >> peer.offset; // absent: de la zero
+        std::string file; // absent sau in formatul vechi (inode): de la zero
+        std::ifstream(peer.state_file) >> file >> peer.offset;
+        peer.file = AofFile::parse(file);
         peers_.push_back(std::move(peer));
     }
 }
@@ -93,7 +94,10 @@ Replicator::Replicator(const std::atomic<uint64_t>& frontier, const Config& cfg,
 Replicator::~Replicator() {
     running_ = false;
     for (std::thread& worker : workers_) worker.join();
-    for (Peer& peer : peers_) disconnect(peer);
+    for (Peer& peer : peers_) {
+        disconnect(peer);
+        if (peer.log >= 0) ::close(peer.log);
+    }
 }
 
 void Replicator::disconnect(Peer& peer) {
@@ -153,44 +157,74 @@ void Replicator::save(const Peer& peer) {
     const std::string tmp = peer.state_file + ".tmp";
     {
         std::ofstream f(tmp, std::ios::trunc);
-        f << peer.inode << ' ' << peer.offset << '\n';
+        f << peer.file->path() << ' ' << peer.offset << '\n';
         if (!f) return;
     }
     ::rename(tmp.c_str(), peer.state_file.c_str());
 }
 
+void Replicator::move_to(Peer& peer, const std::optional<AofFile> file) {
+    if (peer.log >= 0) ::close(peer.log);
+    peer.log = -1;
+    peer.file = file;
+    peer.offset = 0;
+}
+
+bool Replicator::open_log(Peer& peer) {
+    if (peer.log >= 0) return true;
+    if (peer.file) {
+        peer.log = ::open(peer.file->path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (peer.log >= 0 || errno != ENOENT) return peer.log >= 0;
+    }
+    // fara pozitie, sau fisierul ei a fost inlocuit: merge-urile sunt idempotente
+    std::vector<AofFile> live, stale;
+    std::string error;
+    if (!list_aof(&live, &stale, &error) || live.empty()) return false;
+    move_to(peer, live.front());
+    peer.log = ::open(peer.file->path().c_str(), O_RDONLY | O_CLOEXEC);
+    return peer.log >= 0;
+}
+
 bool Replicator::ship(Peer& peer) {
-    // frontiera se citeste INAINTE de AOF: tot ce e sub ea e deja in fisierul citit
+    // frontiera se citeste INAINTE de jurnal: tot ce e sub ea e deja in fisierele citite
     const uint64_t frontier = frontier_.load();
-    const int aof = ::open(kAofPath, O_RDONLY | O_CLOEXEC);
-    if (aof < 0) return false;
     struct stat sb{};
-    if (::fstat(aof, &sb) != 0) {
-        ::close(aof);
-        return false;
+    uint64_t size = 0;
+    bool last = false; // fisierul curent e cel in care se scrie acum
+    for (;;) {
+        if (!open_log(peer)) return false;
+        // disparitia se verifica inaintea urmatorului, iar urmatorul inaintea marimii:
+        // un segment e definitiv din clipa in care exista urmatorul
+        const bool gone = ::stat(peer.file->path().c_str(), &sb) != 0;
+        const AofFile next{peer.file->number + 1};
+        last = ::stat(next.path().c_str(), &sb) != 0;
+        if (last && gone) { // doua rescrieri cat peer-ul era in urma
+            move_to(peer, std::nullopt);
+            continue;
+        }
+        if (::fstat(peer.log, &sb) != 0) return false;
+        size = static_cast<uint64_t>(sb.st_size);
+        if (peer.offset > size) peer.offset = 0; // fisier trunchiat: retrimitem de la inceputul lui
+        if (last || peer.offset < size) break;
+        move_to(peer, next);
+        save(peer);
     }
-    const uint64_t size = static_cast<uint64_t>(sb.st_size);
-    if (static_cast<uint64_t>(sb.st_ino) != peer.inode || peer.offset > size) {
-        // alt fisier (rescriere S8) sau unul trunchiat: retrimitem de la inceput,
-        // merge-urile sunt idempotente
-        peer.inode = static_cast<uint64_t>(sb.st_ino);
-        peer.offset = 0;
+    uint64_t end = size; // capatul jurnalului, masurat de la inceputul fisierului curent
+    for (AofFile f{peer.file->number + 1}; ::stat(f.path().c_str(), &sb) == 0; ++f.number) {
+        end += static_cast<uint64_t>(sb.st_size);
     }
-    peer.lag = size - peer.offset; // si pentru un peer inaccesibil
+    peer.lag = end - peer.offset; // si pentru un peer inaccesibil
     publish(peer);                 // vizibil si cat connect-ul asteapta (pana la kIoTimeoutMs)
 
     if (peer.fd < 0) {
         peer.fd = connect_to(peer.host, peer.port);
         peer.room.clear(); // conexiune noua: camera selectata e iar "default"
         if (peer.fd >= 0 && (!secure(peer) || !authenticate(peer))) disconnect(peer);
-        if (peer.fd < 0) {
-            ::close(aof);
-            return false;
-        }
+        if (peer.fd < 0) return false;
     }
 
     std::string buf(std::min(size - peer.offset, kMaxBatchBytes), '\0');
-    bool read_ok = fsutil::pread_all(aof, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
+    bool read_ok = fsutil::pread_all(peer.log, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
 
     // scrierile de trimis, toate dintr-o singura camera, si, dupa fiecare inregistrare,
     // cate raspunsuri trebuie confirmate pana la ea si offsetul de dupa ea
@@ -242,15 +276,13 @@ bool Replicator::ship(Peer& peer) {
     if (read_ok && marks.empty() && !misaligned && buf.size() < size - peer.offset) {
         // o singura inregistrare mai mare decat un batch: o citim intreaga
         buf.assign(size - peer.offset, '\0');
-        read_ok = fsutil::pread_all(aof, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
+        read_ok = fsutil::pread_all(peer.log, buf.data(), buf.size(), static_cast<off_t>(peer.offset));
         expected = read_ok ? build() : 0;
     }
-    ::close(aof);
     if (read_ok && misaligned && peer.offset > 0) {
-        // offsetul nu cade pe o inregistrare: alt fisier cu acelasi inode (ext4 refoloseste
-        // inode-ul eliberat, deci doua rescrieri cat peer-ul e oprit il pot aduce inapoi).
-        // Fara asta replicarea se oprea pentru totdeauna, cu heartbeat-uri sanatoase si lag
-        // crescator. Retrimitem de la inceput: merge-urile sunt idempotente.
+        // offsetul nu cade pe o inregistrare (fisierul de stare sau jurnalul au fost schimbate
+        // din afara): fara asta replicarea s-ar opri pentru totdeauna, cu heartbeat-uri
+        // sanatoase si lag crescator
         fprintf(stderr, "Replicare: %s:%s offset %llu nu e inceputul unei inregistrari; retrimit de la 0\n",
                 peer.host.c_str(), peer.port.c_str(), static_cast<unsigned long long>(peer.offset));
         peer.offset = 0;
@@ -268,10 +300,10 @@ bool Replicator::ship(Peer& peer) {
     }
     if (alive && expected > 0 && peer.room == room) alive = deliver(peer, out, expected, &acked);
 
-    // la capatul AOF-ului, frontiera (tine loc si de heartbeat), dar doar cu tot batch-ul
+    // la capatul jurnalului, frontiera (tine loc si de heartbeat), dar doar cu tot batch-ul
     // confirmat: ea promite ca scrierile de sub ea au ajuns, iar peer-ul ar respinge
     // reincercarea lor ca prea veche. Altfel, fara nimic de trimis, un PING.
-    const bool reached_end = read_ok && (marks.empty() ? peer.offset : marks.back().second) == size;
+    const bool reached_end = last && read_ok && (marks.empty() ? peer.offset : marks.back().second) == size;
     if (alive && acked == expected && (reached_end || expected == 0)) {
         size_t ok = 0;
         alive = deliver(peer, reached_end ? encode({"REPLFRONTIER", std::to_string(node_id_), std::to_string(frontier)})
@@ -288,7 +320,7 @@ bool Replicator::ship(Peer& peer) {
         peer.offset = offset;
     }
     if (peer.offset != before) save(peer);
-    peer.lag = size - peer.offset;
+    peer.lag = end - peer.offset;
     return alive;
 }
 
