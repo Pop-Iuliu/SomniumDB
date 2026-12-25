@@ -1,21 +1,14 @@
 #include <algorithm>
 #include <iostream>
 #include <string>
-#include <unordered_map>
-#include <vector>
-#include <memory>
 #include <optional>
 #include <cstring>
-#include <cstdlib>
 #include <unistd.h>
-#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <csignal>
 #include <cerrno>
-#include <chrono>
-#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -26,176 +19,24 @@
 #include "src/core/database.h"
 #include "src/config.h"
 #include "src/io/event_loop.h"
-#include "src/net/auth.h"
 #include "src/net/connection.h"
-#include "src/storage/replicator.h"
+#include "src/server/server.h"
 #include "src/server/watchdog.h"
+#include "src/storage/replicator.h"
 
 using namespace std;
-using net::Client;
-
-static constexpr auto AUTH_TIMEOUT = chrono::seconds(10); // SEC-18: cat poate tine un strain un loc
-
-static optional<Database> db; // REF-1: construita in main(), dupa verificarile de pornire
-static Config cfg; // REF-2: citita o singura data, la pornire (load_config)
-static io::EventLoop loop;
-static SSL_CTX* g_tls = nullptr; // SEC-16: SOMNIUM_TLS_CERT + SOMNIUM_TLS_KEY; nullptr = text clar
-
-// S3 "naigie": calutul de munca care nu se opreste pentru niciun client.
-// Fiecare client are o coada de output ordonata; scrierile partiale se reiau
-// pe evenimente io_uring POLLOUT, niciodata prin asteptare blocanta in timpul
-// unei comenzi. Clientii care nu urmeaza citirea sunt deconectati la un cap.
-
-// un PollTicket zboara cu fiecare poll armat in ring; shared_ptr tine clientul
-// viu pana la CQE, chiar daca intre timp a fost deconectat
-struct PollTicket final : io::Completion {
-    shared_ptr<Client> client;
-    bool for_write;
-
-    PollTicket(shared_ptr<Client> c, const bool w) : client(std::move(c)), for_write(w) {}
-    void complete(int result) override;
-};
-
-static struct Listener final : io::Completion {
-    void complete(int fd) override;
-} listener;
-
-static struct Wakeup final : io::Completion {
-    void complete(int result) override;
-} wakeup;
-
-static unordered_map<int, shared_ptr<Client>> clients;
-static vector<PollTicket*> arm_backlog;
-static vector<shared_ptr<Client>> to_flush; // raspunsuri de trimis la capatul iteratiei
-static int g_eventfd = -1;
-static int g_server_fd = -1;
-static bool accept_paused = false;   // acceptul se re-armeaza la urmatorul sweep, nu pe loc
-static unsigned accept_failures = 0; // logate agregat de sweep, cel mult o linie pe secunda
-static int last_accept_error = 0;
-
-static void set_nonblocking(const int fd) {
-    const int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-static void schedule_close(const shared_ptr<Client>& c) {
-    if (c->closed) return;
-    c->closed = true;
-    net::track(*c);
-    if (cfg.trace_fd == -2 || cfg.trace_fd == c->fd)
-        printf("[TRACE] fd %d CLOSE\n", c->fd);
-    db->cleanup_client(c->fd);
-    // un poll armat in ring tine socketul (si clientul, cu bufferele lui) in viata
-    // dupa close; shutdown il trezeste acum si inchide conexiunea efectiv
-    ::shutdown(c->fd, SHUT_RDWR);
-    ::close(c->fd);
-    clients.erase(c->fd);
-    // ticketele in zbor tin shared_ptr; CQE-urile viitoare vad closed si nu fac nimic
-}
-
-static void arm_client(const shared_ptr<Client>& c, const bool for_write) {
-    if (c->closed) return;
-    if (for_write && c->write_armed) return; // deja armat: doar bufferam
-    if (!for_write && c->read_armed) return;
-    // flagul se reporneste la CQE (sau la inchiderea clientului)
-    if (for_write) c->write_armed = true;
-    else c->read_armed = true;
-    if (cfg.trace_fd == -2 || cfg.trace_fd == c->fd)
-        printf("[TRACE] fd %d arm %s (backlog %zu)\n", c->fd, for_write ? "POLLOUT" : "POLLIN", arm_backlog.size());
-    arm_backlog.push_back(new PollTicket(c, for_write));
-}
-
-// inainte de submit: transformam armarile din backlog in SQE-uri.
-// ticketele plecate in ring sunt eliberate la procesarea CQE-ului lor
-static void submit_backlog() {
-    size_t kept = 0;
-    for (size_t i = 0; i < arm_backlog.size(); ++i) {
-        PollTicket* t = arm_backlog[i];
-        if (t->client->closed) {
-            delete t; // inchis intre timp; fara CQE, eliberam aici
-            continue;
-        }
-        if (!loop.poll(t->client->fd, t->for_write ? POLLOUT : POLLIN, *t)) {
-            arm_backlog[kept++] = t; // ring plin: incercam la ciclul urmator
-            continue;
-        }
-        // ownership mutat in ring: ticketul e eliberat la procesarea CQE-ului
-    }
-    arm_backlog.resize(kept);
-}
-
-static uint64_t eventfd_drain_buffer; // buffer stabil pentru citirea eventfd-ului
-
-// listenerul NU mai foloseste poll: accept direct in ring (op blocanta,
-// CQE doar cand exista conexiune). Pollul pe socketul de listen s-a dovedit
-// fragil la kernel 6.8 in setupul asta (CQE pierdut la pornire).
-static void arm_listener() {
-    if (loop.accept(g_server_fd, listener)) return;
-    if (cfg.trace_fd == -2) printf("[TRACE] arm_listener ESUAT (ring plin)\n");
-    accept_paused = true; // reincercam la sweep, altfel serverul nu mai accepta niciodata
-}
-
-static void arm_eventfd() {
-    // read blocant in ring: CQE doar cand contorul eventfd e nenul
-    loop.read(g_eventfd, &eventfd_drain_buffer, sizeof(eventfd_drain_buffer), wakeup);
-}
-
-// Raspunsurile nu pleaca pe loc: bucla le trimite la capatul iteratiei, dupa flush-ul
-// AOF (ca beforeSleep din Redis). Niciun ack nu pleaca inaintea scrierii, iar un client
-// care asteapta mai multe raspunsuri e trezit o singura data.
-static void queue_flush(const shared_ptr<Client>& c) {
-    if (c->flush_queued || c->write_armed) return; // write_armed: socket plin, POLLOUT il readuce aici
-    c->flush_queued = true;
-    to_flush.push_back(c);
-}
-
-static void deliver_pubsub(const int fd, const string& msg) {
-    const auto it = clients.find(fd);
-    if (it == clients.end() || it->second->closed) return;
-    if (it->second->resp3) {
-        // RESP3: acelasi mesaj, trimis ca push ('>' in loc de '*'), ca sa nu se
-        // confunde cu raspunsul unei comenzi trimise de abonat intre timp
-        string push = msg;
-        push[0] = '>';
-        if (!net::enqueue_output(*it->second, push)) return schedule_close(it->second);
-    } else if (!net::enqueue_output(*it->second, msg)) {
-        return schedule_close(it->second);
-    }
-
-    queue_flush(it->second);
-}
-
-static void queue_work() {
-    uint64_t one = 1;
-    if (write(g_eventfd, &one, sizeof(one)) < 0 && errno != EAGAIN) {
-        cerr << "eventfd write esuat: " << strerror(errno) << "\n";
-    }
-}
-
-// ruleaza inputul clientului si face ce a cerut conexiunea (REF-5: inchiderea si
-// armarea raman aici); true = bugetul a lasat input complet neprocesat
-static bool serve(const shared_ptr<Client>& c) {
-    const net::Step step = net::process_buffered(*c, *db);
-    if (step == net::Step::Drop) {
-        schedule_close(c);
-        return false;
-    }
-    if (c->pending_out() > 0) queue_flush(c);
-    arm_client(c, false); // re-arm read
-    return step == net::Step::More;
-}
 
 // SEC-16: SOMNIUM_TLS_CERT si SOMNIUM_TLS_KEY pornesc TLS pentru clienti si pentru replicare
-static bool load_tls() {
+static bool load_tls(const Config& cfg, SSL_CTX*& tls) {
     const auto& cert = cfg.tls_cert;
     const auto& key = cfg.tls_key;
     if (!cert && !key) return true;
-    g_tls = SSL_CTX_new(TLS_method());
+    tls = SSL_CTX_new(TLS_method());
     // un handshake repetat pe aceeasi conexiune costa CPU fara sa treaca prin capuri (OpenSSL 1.1.1 il permite implicit)
-    if (g_tls) SSL_CTX_set_options(g_tls, SSL_OP_NO_RENEGOTIATION);
-    if (cert && key && g_tls && SSL_CTX_set_min_proto_version(g_tls, TLS1_2_VERSION) == 1 &&
-        SSL_CTX_use_certificate_chain_file(g_tls, cert->c_str()) == 1 &&
-        SSL_CTX_use_PrivateKey_file(g_tls, key->c_str(), SSL_FILETYPE_PEM) == 1 && SSL_CTX_check_private_key(g_tls) == 1) {
+    if (tls) SSL_CTX_set_options(tls, SSL_OP_NO_RENEGOTIATION);
+    if (cert && key && tls && SSL_CTX_set_min_proto_version(tls, TLS1_2_VERSION) == 1 &&
+        SSL_CTX_use_certificate_chain_file(tls, cert->c_str()) == 1 &&
+        SSL_CTX_use_PrivateKey_file(tls, key->c_str(), SSL_FILETYPE_PEM) == 1 && SSL_CTX_check_private_key(tls) == 1) {
         return true;
     }
     cerr << "TLS: SOMNIUM_TLS_CERT si SOMNIUM_TLS_KEY trebuie sa fie impreuna un certificat PEM si cheia lui\n";
@@ -207,7 +48,7 @@ static bool load_tls() {
 // snapshot-uri, metrici, replicare). Ca Redis: ridicam limita moale cat permite cea tare,
 // iar daca tot nu ajunge, micsoram SOMNIUM_MAXCLIENTS. Altfel accept() da EMFILE inainte
 // de cap, iar clientul in plus nu mai primeste "max number of clients reached".
-static bool fit_fd_limit() {
+static bool fit_fd_limit(Config& cfg) {
     const rlim_t reserved = 32 + 2 * static_cast<rlim_t>(cfg.peers.size());
     const rlim_t want = std::min<uint64_t>(cfg.maxclients, 1u << 30) + reserved;
     rlimit lim{};
@@ -229,93 +70,17 @@ static bool fit_fd_limit() {
     return true;
 }
 
-// SEC-18: o conexiune care nu se autentifica la timp elibereaza locul (fara
-// parola toti clientii sunt autentificati, deci nu se inchide nimic)
-static void close_unauthenticated(const chrono::steady_clock::time_point now) {
-    vector<shared_ptr<Client>> late;
-    for (const auto& [fd, c] : clients) {
-        if (!c->authenticated && now - c->connected > AUTH_TIMEOUT) late.push_back(c);
-    }
-    for (const auto& c : late) schedule_close(c); // schedule_close modifica `clients`
-}
-
-// pompeaza inputul buffered ramas peste buget (declansat prin eventfd)
-static void pump_work() {
-    vector<shared_ptr<Client>> snapshot;
-    snapshot.reserve(clients.size());
-    for (const auto& [fd, c] : clients) snapshot.push_back(c);
-
-    for (const auto& c : snapshot) {
-        if (c->closed || c->in_buf.empty()) continue;
-        if (serve(c)) queue_work(); // inca mai e lucru: re-signal
-    }
-}
-
-void Listener::complete(const int res) {
-    if (res >= 0 && clients.size() >= cfg.maxclients) {
-        // SEC-6: fara Client, deci fara buffere; doar eroarea si inchiderea
-        static constexpr char kFull[] = "-ERR max number of clients reached\r\n";
-        ::send(res, kFull, sizeof(kFull) - 1, MSG_NOSIGNAL);
-        ::close(res);
-    } else if (res >= 0) {
-        if (cfg.trace_fd == -2) printf("[TRACE] accept fd %d\n", res);
-        set_nonblocking(res); // SOCK_NONBLOCK deja; defensive
-        auto c = make_shared<Client>(res);
-        clients[res] = c;
-        arm_client(c, false);
-    } else if (res != -EINTR) {
-        // accept esuat: logat agregat de sweep si re-armat oricum, altfel
-        // serverul nu mai accepta conexiuni niciodata. Fara fd-uri sau memorie,
-        // un accept re-armat pe loc esueaza din nou pe loc: bucla tinea un
-        // nucleu la 100% si scria milioane de linii de log pe secunda. Atunci
-        // conexiunile asteapta in backlog, iar sweep-ul re-armeaza acceptul.
-        ++accept_failures;
-        last_accept_error = -res;
-        if (res == -EMFILE || res == -ENFILE || res == -ENOBUFS || res == -ENOMEM) {
-            accept_paused = true;
-            return;
-        }
-    }
-    arm_listener(); // re-arm accept
-}
-
-void Wakeup::complete(int) {
-    arm_eventfd(); // re-arm read, apoi pomparea
-    pump_work();
-}
-
-void PollTicket::complete(int) {
-    // shared_ptr garanteaza ca obiectul traieste pana aici
-    const shared_ptr<Client> c = std::move(client);
-    const bool writable = for_write;
-    delete this;
-
-    if (c->closed) return;
-
-    if (writable) {
-        c->write_armed = false;
-        queue_flush(c);
-        return;
-    }
-    c->read_armed = false;
-    if (!net::drain_read(*c)) return schedule_close(c);
-    if (serve(c)) {
-        queue_work(); // mai sunt comenzi buff-uite fara event nou
-    } else if (c->in_buf.size() >= c->input_cap()) {
-        schedule_close(c); // o comanda incompleta a umplut bufferul
-    }
-}
-
 int main() {
     // SEC-3: tot ce cream e doar al proprietarului (si 0600 explicit la fiecare open)
     umask(077);
 
     std::optional<Config> loaded = load_config();
     if (!loaded) return 1;
-    cfg = std::move(*loaded);
-    if (!fit_fd_limit()) return 1;
-    if (!load_tls()) return 1;
-    net::init(cfg, g_tls);
+    Config& cfg = *loaded;
+    if (!fit_fd_limit(cfg)) return 1;
+    static SSL_CTX* tls = nullptr; // nullptr = text clar
+    if (!load_tls(cfg, tls)) return 1;
+    net::init(cfg, tls);
 
     if (cfg.metrics) start_prometheus_exporter(9090, cfg.metrics_bind);
     signal(SIGPIPE, SIG_IGN);
@@ -326,29 +91,30 @@ int main() {
     // loguri utile in fisiere si la moarte prin semnal
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    g_eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (g_eventfd < 0) {
+    const int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (event_fd < 0) {
         cerr << "Nu pot crea eventfd: " << strerror(errno) << "\n";
         return 1;
     }
 
-    g_server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     // listenerul RAMANE blocant: acceptul in ring e gestionat async de io-wq,
     // iar fd nonblocking ar produce re-inarmari in ciclu fara conexiuni
     int opt = 1;
-    setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
     inet_pton(AF_INET, cfg.bind.c_str(), &address.sin_addr); // validata de load_config
     address.sin_port = htons(static_cast<uint16_t>(cfg.port));
 
-    if (bind(g_server_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
+    if (bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
         cerr << "Nu pot face bind pe " << cfg.bind << ":" << cfg.port << ": " << strerror(errno) << "\n";
-        close(g_server_fd);
+        close(listen_fd);
         return 1;
     }
 
+    io::EventLoop loop;
     if (!loop.init(cfg.trace_fd == -2)) {
         cerr << "Eroare la initializarea io_uring. Kernel prea vechi? :( \n";
         return 1;
@@ -357,56 +123,25 @@ int main() {
     // REF-1: datele se deschid abia dupa toate verificarile, deci o pornire gresita
     // (alt server pe port, configuratie invalida) nu atinge directorul de date.
     // Portul accepta conexiuni abia dupa replay-ul AOF, ca inainte.
-    db.emplace(cfg);
-    listen(g_server_fd, 4096);
+    static Database db(cfg);
+    listen(listen_fd, 4096);
 
-    // mesajele Pub/Sub intra in cozile de output ale abonatilor
-    db->set_message_sink(deliver_pubsub);
+    Server server(cfg, db, loop, listen_fd, event_fd);
+    server.arm();
 
-    arm_listener();
-    arm_eventfd();
-
-    cout << "Server pornit (io_uring" << (g_tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
-    static Watchdog watchdog(*db);
+    cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
+    static Watchdog watchdog(db);
     watchdog.start();
 
     // replicare CRDT catre SOMNIUM_PEERS (nimic fara peers)
-    static Replicator replicator(db->replication_frontier(), db->replication_needed(), cfg, g_tls);
+    static Replicator replicator(db.replication_frontier(), db.replication_needed(), cfg, tls);
     replicator.start();
 
-    auto next_sweep = chrono::steady_clock::now();
-
     while (true) {
-        submit_backlog();
-        if (!loop.wait([] { arm_listener(); arm_eventfd(); })) continue;
-
-        // group commit: un singur write() in AOF pentru comenzile intregii iteratii, apoi
-        // raspunsurile; ce nu incape in socket pleaca pe POLLOUT
-        db->flush_aof();
-        for (const auto& c : to_flush) {
-            c->flush_queued = false;
-            if (c->closed) continue;
-            const auto r = net::flush_output(*c);
-            if (r == net::FlushResult::Pending) arm_client(c, true);
-            else if (r == net::FlushResult::Dead) schedule_close(c);
-        }
-        to_flush.clear();
-        if (db->checkpoint_step()) queue_work(); // dupa raspunsuri; mai e de copiat: nu asteptam un eveniment
-
-        if (const auto now = chrono::steady_clock::now(); now >= next_sweep) {
-            close_unauthenticated(now);
-            if (const unsigned failures = net::take_auth_failures()) { // SEC-20: cel mult o linie pe secunda
-                printf("[AUTH] parole gresite: %u\n", failures);
-            }
-            if (accept_failures) {
-                printf("[ACCEPT] esecuri: %u (ultima: %s)\n", accept_failures, strerror(last_accept_error));
-                accept_failures = 0;
-            }
-            if (accept_paused) {
-                accept_paused = false;
-                arm_listener();
-            }
-            next_sweep = now + chrono::seconds(1);
-        }
+        server.submit_backlog();
+        if (!loop.wait([&server] { server.arm(); })) continue;
+        server.reply();
+        if (db.checkpoint_step()) server.queue_work(); // dupa raspunsuri; mai e de copiat: nu asteptam un eveniment
+        server.sweep();
     }
 }

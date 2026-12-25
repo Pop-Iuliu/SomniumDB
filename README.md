@@ -86,14 +86,14 @@ Data files (`appendonly.*`, `room_*.bin`, `room_*.cold`, replication offsets) ar
 
 ```text
 SomniumDB/
-├── main.cpp            # Startup and the client loop
+├── main.cpp            # Startup and the main loop
 ├── src/
 │   ├── config.*        # Every environment variable, read once at startup
 │   ├── core/           # Database: command table, rooms, key commands, CRDT, persistence,
 │   │                   # RESP parser, Pub/Sub, pool allocator, records
 │   ├── io/             # The io_uring event loop
 │   ├── net/            # Client connections: buffers and limits, TLS, AUTH and HELLO
-│   ├── server/         # Prometheus exporter and the maintenance watchdog
+│   ├── server/         # Client registry, Prometheus exporter and the maintenance watchdog
 │   ├── storage/        # AOF, room snapshots, cold storage, replication
 │   └── utils/          # Count-min sketch for LFU eviction
 ├── tests/              # Python suites (run_all.sh), C++ unit tests and fuzzers
