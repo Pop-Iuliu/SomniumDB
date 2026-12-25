@@ -22,19 +22,17 @@ public:
     bool init(bool trace);
 
     // false = ring plin, operatia nu a fost pusa si `done` nu va fi chemat.
-    // accept si read pleaca pe loc; poll, la urmatorul wait()
+    // accept pleaca pe loc; poll, la urmatorul wait()
     bool accept(int fd, Completion& done);
-    bool read(int fd, void* buf, unsigned len, Completion& done);
     bool poll(int fd, unsigned events, Completion& done);
 
-    // Trimite ce e in coada, asteapta cel mult o secunda si cheama ce s-a terminat.
+    // Trimite ce e in coada, asteapta cel mult o secunda (deloc cu block = false) si
+    // cheama ce s-a terminat.
     // `rearm` reia operatiile de la pornire daca prima asteptare nu primeste nimic.
     // false = asteptarea a esuat (deja logat)
-    bool wait(const std::function<void()>& rearm);
+    bool wait(const std::function<void()>& rearm, bool block);
 
 private:
-    void submit(const char* what);
-
     io_uring ring_{};
     bool trace_ = false;
     bool first_wait_ = true; // doar prima asteptare e sensibila la CQE-uri pierdute

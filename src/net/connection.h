@@ -30,6 +30,7 @@ struct Client {
     bool read_armed = false; // starea buclei: un poll e in ring
     bool write_armed = false;
     bool flush_queued = false; // starea buclei: asteapta trimiterea de la capatul iteratiei
+    bool work_queued = false;  // starea buclei: are comenzi intregi ramase peste buget
     bool resp3 = false; // protocolul negociat prin HELLO
     bool authenticated;
     int auth_failures = 0;          // parole gresite pe conexiunea asta; la MAX_AUTH_FAILURES e inchisa

@@ -19,7 +19,7 @@
 
 ### Asynchronous I/O (`io_uring`)
 
-The network event loop runs on Linux `io_uring`: socket readiness, new connections and cross-thread wake-ups (an `eventfd`) complete through Submission and Completion queues shared with the kernel, so one `io_uring_submit_and_wait` call replaces many of the syscalls of an `epoll` loop. Disk I/O does not go through `io_uring`: the AOF uses plain `write()` and `fdatasync` (see [Group commit](#group-commit)).
+The network event loop runs on Linux `io_uring`: socket readiness and new connections complete through Submission and Completion queues shared with the kernel, so one `io_uring_submit_and_wait` call replaces many of the syscalls of an `epoll` loop. Disk I/O does not go through `io_uring`: the AOF uses plain `write()` and `fdatasync` (see [Group commit](#group-commit)).
 
 ### Pool Allocator
 
