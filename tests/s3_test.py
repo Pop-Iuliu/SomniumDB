@@ -1,6 +1,9 @@
 """S3 acceptance: output nebloctant, fair-share, pubsub cu abonati lenti."""
 
+import os
+import signal
 import sys
+import threading
 import time
 
 from common import Server, resp_cmd, recv_until, report
@@ -63,12 +66,22 @@ def main():
         check("publisher ramane rapid cu abonat lent", pmax < 2.0, f"max={pmax*1000:.0f}ms")
         print(f"  publish latencies: avg={sum(pub_lat)/len(pub_lat)*1000:.1f}ms max={pmax*1000:.1f}ms")
 
-        # 4) pipeline buffered se termina singur (eventfd pump)
+        # 4) un pipeline peste bugetul unei ture (8192 de comenzi) se termina singur: daca
+        # bucla ar astepta un eveniment intre ture, ar dura cate o secunda fiecare. Serverul
+        # e oprit cat trimitem, ca totul sa ajunga deodata: fiecare bucata sosita l-ar trezi.
+        # Mai multe runde: fereastra TCP a conexiunii creste abia dupa prima
         big = srv.connect()
-        big.sendall(b"".join(resp_cmd("SET", f"pipe:{i}", f"val-{i}") for i in range(3000)))
-        buf = recv_until(big, 3000, timeout=10)
-        check("pipeline buffered se termina singur (eventfd pump)",
-              buf.count(b"+OK") == 3000, f"got {buf.count(b'+OK')}/3000")
+        n = 100_000
+        for _ in range(4):
+            os.kill(srv.proc.pid, signal.SIGSTOP)
+            threading.Timer(0.2, os.kill, (srv.proc.pid, signal.SIGCONT)).start()
+            t3 = time.time()
+            big.sendall(resp_cmd("PING") * n)
+            got = recv_until(big, n, timeout=10).count(b"+PONG")
+            took = time.time() - t3
+            if got != n or took >= 4:
+                break
+        check("pipeline buffered se termina singur", got == n and took < 4, f"got {got}/{n} in {took:.1f}s")
 
         for s in (slow, fast, sub, pub, big):
             s.close()

@@ -5,7 +5,6 @@
 // (buffere, TLS, parsare, AUTH) e in net/connection.
 
 #include <chrono>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -21,13 +20,14 @@
 // unei comenzi. Clientii care nu urmeaza citirea sunt deconectati la un cap.
 class Server {
 public:
-    // listen_fd si event_fd sunt deja deschise; net::init() a fost chemat
-    Server(const Config& cfg, Database& db, io::EventLoop& loop, int listen_fd, int event_fd);
+    // listen_fd e deja deschis; net::init() a fost chemat
+    Server(const Config& cfg, Database& db, io::EventLoop& loop, int listen_fd);
 
-    void arm();            // accept si eventfd: la pornire si daca prima asteptare nu primeste nimic
+    void arm_listener();   // la pornire si daca prima asteptare nu primeste nimic
     void submit_backlog(); // inainte de asteptare
+    void resume();         // dupa asteptare: inca un buget pentru clientii care l-au depasit
+    bool has_work() const { return !to_resume_.empty(); }
     void reply();          // la capatul iteratiei: AOF, apoi raspunsurile
-    void queue_work();     // trezeste bucla fara un eveniment nou
     void sweep();          // cel mult o data pe secunda
 
 private:
@@ -50,22 +50,10 @@ private:
         void complete(const int result) override { server.accepted(result); }
     };
 
-    struct Wakeup final : io::Completion {
-        Server& server;
-        explicit Wakeup(Server& s) : server(s) {}
-        void complete(int) override {
-            server.arm_eventfd(); // re-arm read, apoi pomparea
-            server.pump_work();
-        }
-    };
-
-    void arm_listener();
-    void arm_eventfd();
     void arm_client(const ClientPtr& c, bool for_write);
     void accepted(int res);
     void ready(const ClientPtr& c, bool for_write);
-    bool serve(const ClientPtr& c);
-    void pump_work();
+    void serve(const ClientPtr& c);
     void queue_flush(const ClientPtr& c);
     void deliver_pubsub(int fd, const std::string& msg);
     void schedule_close(const ClientPtr& c);
@@ -75,16 +63,14 @@ private:
     Database& db_;
     io::EventLoop& loop_;
     const int listen_fd_;
-    const int event_fd_;
     Listener listener_{*this};
-    Wakeup wakeup_{*this};
-    uint64_t eventfd_drain_buffer_ = 0; // buffer stabil pentru citirea eventfd-ului
 
     std::unordered_map<int, ClientPtr> clients_;
     std::vector<PollTicket*> arm_backlog_;
-    std::vector<ClientPtr> to_flush_; // raspunsuri de trimis la capatul iteratiei
-    bool accept_paused_ = false;      // acceptul se re-armeaza la urmatorul sweep, nu pe loc
-    unsigned accept_failures_ = 0;    // logate agregat de sweep, cel mult o linie pe secunda
+    std::vector<ClientPtr> to_resume_; // au comenzi intregi ramase in in_buf
+    std::vector<ClientPtr> to_flush_;  // raspunsuri de trimis la capatul iteratiei
+    bool accept_paused_ = false;       // acceptul se re-armeaza la urmatorul sweep, nu pe loc
+    unsigned accept_failures_ = 0;     // logate agregat de sweep, cel mult o linie pe secunda
     int last_accept_error_ = 0;
     std::chrono::steady_clock::time_point next_sweep_ = std::chrono::steady_clock::now();
 };

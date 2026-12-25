@@ -9,7 +9,6 @@
 #include <arpa/inet.h>
 #include <csignal>
 #include <cerrno>
-#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <openssl/err.h>
@@ -91,12 +90,6 @@ int main() {
     // loguri utile in fisiere si la moarte prin semnal
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    const int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (event_fd < 0) {
-        cerr << "Nu pot crea eventfd: " << strerror(errno) << "\n";
-        return 1;
-    }
-
     const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     // listenerul RAMANE blocant: acceptul in ring e gestionat async de io-wq,
     // iar fd nonblocking ar produce re-inarmari in ciclu fara conexiuni
@@ -126,8 +119,8 @@ int main() {
     static Database db(cfg);
     listen(listen_fd, 4096);
 
-    Server server(cfg, db, loop, listen_fd, event_fd);
-    server.arm();
+    Server server(cfg, db, loop, listen_fd);
+    server.arm_listener();
 
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(db);
@@ -137,11 +130,14 @@ int main() {
     static Replicator replicator(db.replication_frontier(), db.replication_needed(), cfg, tls);
     replicator.start();
 
+    bool busy = false; // a ramas de lucru: nu asteptam un eveniment
     while (true) {
         server.submit_backlog();
-        if (!loop.wait([&server] { server.arm(); })) continue;
+        if (!loop.wait([&server] { server.arm_listener(); }, !busy)) continue;
+        server.resume();
         server.reply();
-        if (db.checkpoint_step()) server.queue_work(); // dupa raspunsuri; mai e de copiat: nu asteptam un eveniment
+        busy = db.checkpoint_step(); // dupa raspunsuri
+        busy |= server.has_work();
         server.sweep();
     }
 }

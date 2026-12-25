@@ -4,10 +4,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <iostream>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 #include "../net/auth.h"
 
 using namespace std;
@@ -20,8 +20,8 @@ static void set_nonblocking(const int fd) {
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-Server::Server(const Config& cfg, Database& db, io::EventLoop& loop, const int listen_fd, const int event_fd)
-    : cfg_(cfg), db_(db), loop_(loop), listen_fd_(listen_fd), event_fd_(event_fd) {
+Server::Server(const Config& cfg, Database& db, io::EventLoop& loop, const int listen_fd)
+    : cfg_(cfg), db_(db), loop_(loop), listen_fd_(listen_fd) {
     // mesajele Pub/Sub intra in cozile de output ale abonatilor
     db_.set_message_sink([this](const int fd, const string& msg) { deliver_pubsub(fd, msg); });
 }
@@ -72,11 +72,6 @@ void Server::submit_backlog() {
     arm_backlog_.resize(kept);
 }
 
-void Server::arm() {
-    arm_listener();
-    arm_eventfd();
-}
-
 // listenerul NU mai foloseste poll: accept direct in ring (op blocanta,
 // CQE doar cand exista conexiune). Pollul pe socketul de listen s-a dovedit
 // fragil la kernel 6.8 in setupul asta (CQE pierdut la pornire).
@@ -84,11 +79,6 @@ void Server::arm_listener() {
     if (loop_.accept(listen_fd_, listener_)) return;
     if (cfg_.trace_fd == -2) printf("[TRACE] arm_listener ESUAT (ring plin)\n");
     accept_paused_ = true; // reincercam la sweep, altfel serverul nu mai accepta niciodata
-}
-
-void Server::arm_eventfd() {
-    // read blocant in ring: CQE doar cand contorul eventfd e nenul
-    loop_.read(event_fd_, &eventfd_drain_buffer_, sizeof(eventfd_drain_buffer_), wakeup_);
 }
 
 // Raspunsurile nu pleaca pe loc: bucla le trimite la capatul iteratiei, dupa flush-ul
@@ -116,24 +106,18 @@ void Server::deliver_pubsub(const int fd, const string& msg) {
     queue_flush(it->second);
 }
 
-void Server::queue_work() {
-    uint64_t one = 1;
-    if (write(event_fd_, &one, sizeof(one)) < 0 && errno != EAGAIN) {
-        cerr << "eventfd write esuat: " << strerror(errno) << "\n";
-    }
-}
-
 // ruleaza inputul clientului si face ce a cerut conexiunea (REF-5: inchiderea si
-// armarea raman aici); true = bugetul a lasat input complet neprocesat
-bool Server::serve(const ClientPtr& c) {
+// armarea raman aici)
+void Server::serve(const ClientPtr& c) {
     const net::Step step = net::process_buffered(*c, db_);
-    if (step == net::Step::Drop) {
-        schedule_close(c);
-        return false;
-    }
+    if (step == net::Step::Drop) return schedule_close(c);
     if (c->pending_out() > 0) queue_flush(c);
     arm_client(c, false); // re-arm read
-    return step == net::Step::More;
+    if (step == net::Step::More) {
+        if (!std::exchange(c->work_queued, true)) to_resume_.push_back(c);
+    } else if (c->in_buf.size() >= c->input_cap()) {
+        schedule_close(c); // o comanda incompleta a umplut bufferul
+    }
 }
 
 // SEC-18: o conexiune care nu se autentifica la timp elibereaza locul (fara
@@ -146,15 +130,11 @@ void Server::close_unauthenticated(const chrono::steady_clock::time_point now) {
     for (const auto& c : late) schedule_close(c); // schedule_close modifica clients_
 }
 
-// pompeaza inputul buffered ramas peste buget (declansat prin eventfd)
-void Server::pump_work() {
-    vector<ClientPtr> snapshot;
-    snapshot.reserve(clients_.size());
-    for (const auto& [fd, c] : clients_) snapshot.push_back(c);
-
-    for (const auto& c : snapshot) {
-        if (c->closed || c->in_buf.empty()) continue;
-        if (serve(c)) queue_work(); // inca mai e lucru: re-signal
+void Server::resume() {
+    // serve() pune la loc clientii care mai au de lucru: ei continua la iteratia urmatoare
+    for (const auto& c : std::exchange(to_resume_, {})) {
+        c->work_queued = false;
+        if (!c->closed) serve(c);
     }
 }
 
@@ -203,11 +183,7 @@ void Server::ready(const ClientPtr& c, const bool for_write) {
     }
     c->read_armed = false;
     if (!net::drain_read(*c)) return schedule_close(c);
-    if (serve(c)) {
-        queue_work(); // mai sunt comenzi buff-uite fara event nou
-    } else if (c->in_buf.size() >= c->input_cap()) {
-        schedule_close(c); // o comanda incompleta a umplut bufferul
-    }
+    serve(c);
 }
 
 // group commit: un singur write() in AOF pentru comenzile intregii iteratii, apoi
