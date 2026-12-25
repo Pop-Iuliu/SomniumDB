@@ -3,7 +3,7 @@
 // REF-5: conexiunea unui client, de la socket pana la Database: bufferele si
 // capurile lor (SEC-17, SEC-19, SEC-22), TLS (SEC-16), parsarea si poarta AUTH
 // (SEC-2). Nu atinge ring-ul io_uring si nici registrul clientilor: intoarce ce
-// trebuie facut (inchis, armat, pompat), iar bucla din main.cpp face.
+// trebuie facut (inchis, armat, pompat), iar Server face.
 
 #include <chrono>
 #include <cstddef>

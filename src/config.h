@@ -13,7 +13,7 @@
 enum class AofSync { Always, Everysec, Off }; // SOMNIUM_AOF_SYNC: always / everysec / no
 
 struct Config {
-    // serverul (main.cpp)
+    // serverul (main.cpp, src/server/server)
     int port = 6379;                              // REDIS_PORT
     std::string bind = "127.0.0.1";               // SOMNIUM_BIND (IPv4); SEC-1: implicit doar localhost
     std::string password;                         // SOMNIUM_PASSWORD; gol = fara autentificare

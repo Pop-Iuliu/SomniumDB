@@ -40,6 +40,8 @@ add_executable(Redis main.cpp
         src/core/room.h
         src/server/metrics.h
         src/server/metrics.cpp
+        src/server/server.h
+        src/server/server.cpp
         src/server/watchdog.h
         src/server/watchdog.cpp
         src/storage/aof_manager.h
