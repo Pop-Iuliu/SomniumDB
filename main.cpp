@@ -15,7 +15,6 @@
 #include <csignal>
 #include <cerrno>
 #include <chrono>
-#include <liburing.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -26,6 +25,7 @@
 #include "src/server/metrics.h"
 #include "src/core/database.h"
 #include "src/config.h"
+#include "src/io/event_loop.h"
 #include "src/net/auth.h"
 #include "src/net/connection.h"
 #include "src/storage/replicator.h"
@@ -34,11 +34,11 @@
 using namespace std;
 using net::Client;
 
-#define URING_ENTRIES 4096
 static constexpr auto AUTH_TIMEOUT = chrono::seconds(10); // SEC-18: cat poate tine un strain un loc
 
 static optional<Database> db; // REF-1: construita in main(), dupa verificarile de pornire
 static Config cfg; // REF-2: citita o singura data, la pornire (load_config)
+static io::EventLoop loop;
 static SSL_CTX* g_tls = nullptr; // SEC-16: SOMNIUM_TLS_CERT + SOMNIUM_TLS_KEY; nullptr = text clar
 
 // S3 "naigie": calutul de munca care nu se opreste pentru niciun client.
@@ -48,13 +48,21 @@ static SSL_CTX* g_tls = nullptr; // SEC-16: SOMNIUM_TLS_CERT + SOMNIUM_TLS_KEY; 
 
 // un PollTicket zboara cu fiecare poll armat in ring; shared_ptr tine clientul
 // viu pana la CQE, chiar daca intre timp a fost deconectat
-struct PollTicket {
+struct PollTicket final : io::Completion {
     shared_ptr<Client> client;
     bool for_write;
+
+    PollTicket(shared_ptr<Client> c, const bool w) : client(std::move(c)), for_write(w) {}
+    void complete(int result) override;
 };
 
-static PollTicket eventfd_ticket{nullptr, false};
-static PollTicket listener_ticket{nullptr, false};
+static struct Listener final : io::Completion {
+    void complete(int fd) override;
+} listener;
+
+static struct Wakeup final : io::Completion {
+    void complete(int result) override;
+} wakeup;
 
 static unordered_map<int, shared_ptr<Client>> clients;
 static vector<PollTicket*> arm_backlog;
@@ -94,12 +102,12 @@ static void arm_client(const shared_ptr<Client>& c, const bool for_write) {
     else c->read_armed = true;
     if (cfg.trace_fd == -2 || cfg.trace_fd == c->fd)
         printf("[TRACE] fd %d arm %s (backlog %zu)\n", c->fd, for_write ? "POLLOUT" : "POLLIN", arm_backlog.size());
-    arm_backlog.push_back(new PollTicket{c, for_write});
+    arm_backlog.push_back(new PollTicket(c, for_write));
 }
 
 // inainte de submit: transformam armarile din backlog in SQE-uri.
 // ticketele plecate in ring sunt eliberate la procesarea CQE-ului lor
-static void submit_backlog(io_uring* ring) {
+static void submit_backlog() {
     size_t kept = 0;
     for (size_t i = 0; i < arm_backlog.size(); ++i) {
         PollTicket* t = arm_backlog[i];
@@ -107,13 +115,10 @@ static void submit_backlog(io_uring* ring) {
             delete t; // inchis intre timp; fara CQE, eliberam aici
             continue;
         }
-        io_uring_sqe* sqe = io_uring_get_sqe(ring);
-        if (!sqe) {
+        if (!loop.poll(t->client->fd, t->for_write ? POLLOUT : POLLIN, *t)) {
             arm_backlog[kept++] = t; // ring plin: incercam la ciclul urmator
             continue;
         }
-        io_uring_prep_poll_add(sqe, t->client->fd, t->for_write ? POLLOUT : POLLIN);
-        io_uring_sqe_set_data(sqe, t);
         // ownership mutat in ring: ticketul e eliberat la procesarea CQE-ului
     }
     arm_backlog.resize(kept);
@@ -124,27 +129,15 @@ static uint64_t eventfd_drain_buffer; // buffer stabil pentru citirea eventfd-ul
 // listenerul NU mai foloseste poll: accept direct in ring (op blocanta,
 // CQE doar cand exista conexiune). Pollul pe socketul de listen s-a dovedit
 // fragil la kernel 6.8 in setupul asta (CQE pierdut la pornire).
-static void arm_listener(io_uring* ring) {
-    io_uring_sqe* sqe = io_uring_get_sqe(ring);
-    if (!sqe) {
-        if (cfg.trace_fd == -2) printf("[TRACE] arm_listener ESUAT (sqe null)\n");
-        accept_paused = true; // reincercam la sweep, altfel serverul nu mai accepta niciodata
-        return;
-    }
-    io_uring_prep_accept(sqe, g_server_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    io_uring_sqe_set_data(sqe, &listener_ticket);
-    const int submitted = io_uring_submit(ring);
-    if (cfg.trace_fd == -2) printf("[TRACE] arm_listener submit=%d\n", submitted);
+static void arm_listener() {
+    if (loop.accept(g_server_fd, listener)) return;
+    if (cfg.trace_fd == -2) printf("[TRACE] arm_listener ESUAT (ring plin)\n");
+    accept_paused = true; // reincercam la sweep, altfel serverul nu mai accepta niciodata
 }
 
-static void arm_eventfd(io_uring* ring) {
-    io_uring_sqe* sqe = io_uring_get_sqe(ring);
-    if (!sqe) return;
+static void arm_eventfd() {
     // read blocant in ring: CQE doar cand contorul eventfd e nenul
-    io_uring_prep_read(sqe, g_eventfd, &eventfd_drain_buffer, sizeof(eventfd_drain_buffer), 0);
-    io_uring_sqe_set_data(sqe, &eventfd_ticket);
-    const int submitted = io_uring_submit(ring);
-    if (cfg.trace_fd == -2) printf("[TRACE] arm_eventfd submit=%d\n", submitted);
+    loop.read(g_eventfd, &eventfd_drain_buffer, sizeof(eventfd_drain_buffer), wakeup);
 }
 
 // Raspunsurile nu pleaca pe loc: bucla le trimite la capatul iteratiei, dupa flush-ul
@@ -258,6 +251,61 @@ static void pump_work() {
     }
 }
 
+void Listener::complete(const int res) {
+    if (res >= 0 && clients.size() >= cfg.maxclients) {
+        // SEC-6: fara Client, deci fara buffere; doar eroarea si inchiderea
+        static constexpr char kFull[] = "-ERR max number of clients reached\r\n";
+        ::send(res, kFull, sizeof(kFull) - 1, MSG_NOSIGNAL);
+        ::close(res);
+    } else if (res >= 0) {
+        if (cfg.trace_fd == -2) printf("[TRACE] accept fd %d\n", res);
+        set_nonblocking(res); // SOCK_NONBLOCK deja; defensive
+        auto c = make_shared<Client>(res);
+        clients[res] = c;
+        arm_client(c, false);
+    } else if (res != -EINTR) {
+        // accept esuat: logat agregat de sweep si re-armat oricum, altfel
+        // serverul nu mai accepta conexiuni niciodata. Fara fd-uri sau memorie,
+        // un accept re-armat pe loc esueaza din nou pe loc: bucla tinea un
+        // nucleu la 100% si scria milioane de linii de log pe secunda. Atunci
+        // conexiunile asteapta in backlog, iar sweep-ul re-armeaza acceptul.
+        ++accept_failures;
+        last_accept_error = -res;
+        if (res == -EMFILE || res == -ENFILE || res == -ENOBUFS || res == -ENOMEM) {
+            accept_paused = true;
+            return;
+        }
+    }
+    arm_listener(); // re-arm accept
+}
+
+void Wakeup::complete(int) {
+    arm_eventfd(); // re-arm read, apoi pomparea
+    pump_work();
+}
+
+void PollTicket::complete(int) {
+    // shared_ptr garanteaza ca obiectul traieste pana aici
+    const shared_ptr<Client> c = std::move(client);
+    const bool writable = for_write;
+    delete this;
+
+    if (c->closed) return;
+
+    if (writable) {
+        c->write_armed = false;
+        queue_flush(c);
+        return;
+    }
+    c->read_armed = false;
+    if (!net::drain_read(*c)) return schedule_close(c);
+    if (serve(c)) {
+        queue_work(); // mai sunt comenzi buff-uite fara event nou
+    } else if (c->in_buf.size() >= c->input_cap()) {
+        schedule_close(c); // o comanda incompleta a umplut bufferul
+    }
+}
+
 int main() {
     // SEC-3: tot ce cream e doar al proprietarului (si 0600 explicit la fiecare open)
     umask(077);
@@ -301,8 +349,7 @@ int main() {
         return 1;
     }
 
-    struct io_uring ring;
-    if (io_uring_queue_init(URING_ENTRIES, &ring, 0) < 0) {
+    if (!loop.init(cfg.trace_fd == -2)) {
         cerr << "Eroare la initializarea io_uring. Kernel prea vechi? :( \n";
         return 1;
     }
@@ -316,8 +363,8 @@ int main() {
     // mesajele Pub/Sub intra in cozile de output ale abonatilor
     db->set_message_sink(deliver_pubsub);
 
-    arm_listener(&ring);
-    arm_eventfd(&ring);
+    arm_listener();
+    arm_eventfd();
 
     cout << "Server pornit (io_uring" << (g_tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(*db);
@@ -327,112 +374,11 @@ int main() {
     static Replicator replicator(db->replication_frontier(), db->replication_needed(), cfg, g_tls);
     replicator.start();
 
-    bool first_wait = true; // doar prima asteptare e sensibila la CQE-uri pierdute
     auto next_sweep = chrono::steady_clock::now();
 
     while (true) {
-        submit_backlog(&ring);
-
-        int ret;
-        if (first_wait) {
-            // prima asteptare: cu timeout - pe acest kernel am vazut CQE-ul
-            // de listener pierdut la pornire (poll/accept armat corect,
-            // conexiune in coada, si totusi nimic). La timeout re-submittm.
-            __kernel_timespec wait_ts{3, 0};
-            io_uring_cqe *first_cqe = nullptr;
-            io_uring_submit(&ring);
-            ret = io_uring_wait_cqe_timeout(&ring, &first_cqe, &wait_ts);
-            if (ret == -ETIME) {
-                if (cfg.trace_fd == -2) printf("[TRACE] prima asteptare timeout - resubmit armarilor\n");
-                arm_listener(&ring);
-                arm_eventfd(&ring);
-                continue;
-            }
-            first_wait = false;
-        } else {
-            // cel mult o secunda de asteptare: bucla trebuie sa ajunga la sweep-ul de mai jos
-            __kernel_timespec tick{1, 0};
-            io_uring_cqe *ready = nullptr;
-            ret = io_uring_submit_and_wait_timeout(&ring, &ready, 1, &tick, nullptr);
-        }
-        if (ret < 0 && ret != -EINTR && ret != -ETIME) {
-            cerr << "io_uring_submit_and_wait esuat: " << strerror(-ret) << "\n";
-            continue;
-        }
-        if (cfg.trace_fd == -2) printf("[TRACE] submit_and_wait ret=%d\n", ret);
-
-        io_uring_cqe *cqe;
-        unsigned head;
-        unsigned count = 0;
-
-        io_uring_for_each_cqe(&ring, head, cqe) {
-            count++;
-            auto* ticket = static_cast<PollTicket*>(io_uring_cqe_get_data(cqe));
-
-            if (cfg.trace_fd == -2)
-                printf("[TRACE] CQE res=%d ticket=%p\n", cqe->res, (void*)ticket);
-
-            if (ticket == &listener_ticket) {
-                const int res = cqe->res;
-                if (res >= 0 && clients.size() >= cfg.maxclients) {
-                    // SEC-6: fara Client, deci fara buffere; doar eroarea si inchiderea
-                    static constexpr char kFull[] = "-ERR max number of clients reached\r\n";
-                    ::send(res, kFull, sizeof(kFull) - 1, MSG_NOSIGNAL);
-                    ::close(res);
-                } else if (res >= 0) {
-                    if (cfg.trace_fd == -2) printf("[TRACE] accept fd %d\n", res);
-                    set_nonblocking(res); // SOCK_NONBLOCK deja; defensive
-                    auto c = make_shared<Client>(res);
-                    clients[res] = c;
-                    arm_client(c, false);
-                } else if (res != -EINTR) {
-                    // accept esuat: logat agregat de sweep si re-armat oricum, altfel
-                    // serverul nu mai accepta conexiuni niciodata. Fara fd-uri sau memorie,
-                    // un accept re-armat pe loc esueaza din nou pe loc: bucla tinea un
-                    // nucleu la 100% si scria milioane de linii de log pe secunda. Atunci
-                    // conexiunile asteapta in backlog, iar sweep-ul re-armeaza acceptul.
-                    ++accept_failures;
-                    last_accept_error = -res;
-                    if (res == -EMFILE || res == -ENFILE || res == -ENOBUFS || res == -ENOMEM) {
-                        accept_paused = true;
-                        continue;
-                    }
-                }
-                arm_listener(&ring); // re-arm accept
-                continue;
-            }
-
-            if (ticket == &eventfd_ticket) {
-                arm_eventfd(&ring); // re-arm read, apoi pomparea
-                pump_work();
-                continue;
-            }
-
-            // ticket de client: shared_ptr garanteaza ca obiectul traieste pana aici
-            const shared_ptr<Client> c = ticket->client;
-            const bool for_write = ticket->for_write;
-            delete ticket;
-
-            if (c->closed) continue;
-
-            if (for_write) {
-                c->write_armed = false;
-                queue_flush(c);
-            } else {
-                c->read_armed = false;
-                if (!net::drain_read(*c)) {
-                    schedule_close(c);
-                    continue;
-                }
-                if (serve(c)) {
-                    queue_work(); // mai sunt comenzi buff-uite fara event nou
-                } else if (c->in_buf.size() >= c->input_cap()) {
-                    schedule_close(c); // o comanda incompleta a umplut bufferul
-                }
-            }
-        }
-
-        io_uring_cq_advance(&ring, count);
+        submit_backlog();
+        if (!loop.wait([] { arm_listener(); arm_eventfd(); })) continue;
 
         // group commit: un singur write() in AOF pentru comenzile intregii iteratii, apoi
         // raspunsurile; ce nu incape in socket pleaca pe POLLOUT
@@ -458,7 +404,7 @@ int main() {
             }
             if (accept_paused) {
                 accept_paused = false;
-                arm_listener(&ring);
+                arm_listener();
             }
             next_sweep = now + chrono::seconds(1);
         }
