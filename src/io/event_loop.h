@@ -3,10 +3,14 @@
 // SOLO-1: ring-ul io_uring si asteptarea lui. Nu stie de clienti sau de comenzi:
 // fiecare operatie are un Completion, chemat cu rezultatul ei.
 
+#include <algorithm>
 #include <chrono>
 #include <coroutine>
+#include <cstdint>
 #include <functional>
 #include <liburing.h>
+#include <string_view>
+#include <vector>
 
 namespace io {
 
@@ -66,16 +70,45 @@ public:
                            Completion& done) mutable { timer(ts, done); });
     }
     // fd trebuie sa ramana deschis pana la rezultat: kernelul il cauta abia cand ruleaza operatia
-    auto fdatasync(const int fd) {
-        return Awaiter([this, fd](Completion& done) {
+    auto fsync(const int fd, const unsigned flags = 0) {
+        return Awaiter([this, fd, flags](Completion& done) {
             io_uring_sqe* s = sqe();
-            io_uring_prep_fsync(s, fd, IORING_FSYNC_DATASYNC);
+            io_uring_prep_fsync(s, fd, flags);
+            io_uring_sqe_set_data(s, &done);
+        });
+    }
+    auto fdatasync(const int fd) { return fsync(fd, IORING_FSYNC_DATASYNC); }
+    // octetii scrisi, poate mai putini; `data` traieste si ea pana la rezultat
+    auto write(const int fd, const std::string_view data, const uint64_t offset) {
+        return Awaiter([this, fd, data, offset](Completion& done) {
+            io_uring_sqe* s = sqe();
+            io_uring_prep_write(s, fd, data.data(), static_cast<unsigned>(data.size()), offset);
             io_uring_sqe_set_data(s, &done);
         });
     }
 
-    // Trimite ce e in coada, asteapta cel mult o secunda (deloc cu block = false) si
-    // cheama ce s-a terminat.
+    // O munca lunga lasa comenzile sa treaca: continua la urmatorul slices() si afla cat are voie
+    // sa tina felia ei (cel putin un pas). Dupa o iteratie cu multe comenzi (pana la 8192 de
+    // client), cat au durat ele, pana la 5 ms, sau un sfert daca au durat mult: altfel jurnalul ar
+    // creste mai repede decat avanseaza munca
+    auto yield() {
+        struct Yield {
+            EventLoop& loop;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(const std::coroutine_handle<> waiter) { loop.yielded_.push_back(waiter); }
+            std::chrono::nanoseconds await_resume() const {
+                const std::chrono::nanoseconds busy = std::chrono::steady_clock::now() - start;
+                return std::max(std::min<std::chrono::nanoseconds>(busy, std::chrono::milliseconds(5)), busy / 4);
+            }
+        };
+        return Yield{*this};
+    }
+    // reia corutinele care au cedat; bucla il cheama dupa raspunsuri
+    void slices();
+
+    // Trimite ce e in coada, asteapta cel mult o secunda (deloc cu block = false sau cat o
+    // corutina a cedat) si cheama ce s-a terminat.
     // `rearm` reia operatiile de la pornire daca prima asteptare nu primeste nimic.
     // false = asteptarea a esuat (deja logat)
     bool wait(const std::function<void()>& rearm, bool block);
@@ -87,6 +120,7 @@ private:
     void timer(__kernel_timespec& time, Completion& done);
 
     io_uring ring_{};
+    std::vector<std::coroutine_handle<>> yielded_;
     bool trace_ = false;
     bool first_wait_ = true; // doar prima asteptare e sensibila la CQE-uri pierdute
 };

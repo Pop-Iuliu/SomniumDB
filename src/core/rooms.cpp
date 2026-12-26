@@ -184,7 +184,7 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
 
 // COMPACT: fiecare camera activa cu fisier cold; octetii recuperati in total
 std::string Database::handle_compact() {
-    if (imaged_) return "-ERR checkpoint in progress, try again later\r\n"; // vezi Room::imaging
+    if (checkpoint_) return "-ERR checkpoint in progress, try again later\r\n"; // vezi Room::imaging
     long long total = 0;
     bool ok = true;
     std::shared_lock rooms_lock(rooms_mutex);

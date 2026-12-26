@@ -103,7 +103,7 @@ jobs:
       - name: Fuzz snapshot-urile (60 s)
         run: |
           clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined tests/fuzz_snapshot.cpp \
-            src/storage/snapshot_manager.cpp src/server/metrics.cpp -o fuzz_snapshot
+            src/storage/snapshot_manager.cpp src/server/metrics.cpp src/io/event_loop.cpp -luring -o fuzz_snapshot
           ./fuzz_snapshot -max_total_time=60
 
       # SEC-23: tot ce urmeaza dupa parser, pentru orice client autentificat.

@@ -7,7 +7,7 @@ import urllib.request
 
 from common import Server, Client, report, run_with_retry
 
-THREADS = 5  # scade cu fiecare pas din singlethreadprogress.md, pana la 1
+THREADS = 4  # scade cu fiecare pas din singlethreadprogress.md, pana la 1
 
 
 def threads(pid):

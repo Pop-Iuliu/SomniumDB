@@ -21,7 +21,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, const size_t size) {
         cfg.aof_sync = AofSync::Off;
         cfg.aof_rewrite_min_bytes = UINT64_MAX; // fara rescriere automata (fork)
         cfg.maxmemory = 16 << 20;               // RSS marginit; restul ajunge in cold storage
-        auto* d = new Database(cfg);
+        static io::EventLoop loop; // niciodata pornita: fara everysec si checkpoint-uri
+        auto* d = new Database(cfg, loop);
         d->set_message_sink([](int, const std::string&) {}); // PUBLISH catre un abonat
         return d;
     }();

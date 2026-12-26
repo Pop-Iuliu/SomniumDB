@@ -116,13 +116,12 @@ int main() {
     // REF-1: datele se deschid abia dupa toate verificarile, deci o pornire gresita
     // (alt server pe port, configuratie invalida) nu atinge directorul de date.
     // Portul accepta conexiuni abia dupa replay-ul AOF, ca inainte.
-    static Database db(cfg);
+    static Database db(cfg, loop);
     listen(listen_fd, 4096);
 
     Server server(cfg, db, loop, listen_fd);
     server.arm_listener();
     if (metrics_fd >= 0) serve_metrics(loop, metrics_fd);
-    db.start_sync(loop);
 
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(db);
@@ -138,8 +137,9 @@ int main() {
         if (!loop.wait([&server] { server.arm_listener(); }, !busy)) continue;
         server.resume();
         server.reply();
-        busy = db.checkpoint_step(); // dupa raspunsuri
-        busy |= server.has_work();
+        db.checkpoint_if_due(); // dupa raspunsuri
+        loop.slices();
+        busy = server.has_work();
         server.sweep();
     }
 }

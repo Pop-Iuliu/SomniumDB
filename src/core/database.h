@@ -9,7 +9,6 @@
 #include <memory>
 #include <atomic>
 #include <functional>
-#include <future>
 #include "pubsub.h"
 #include "pool_allocator.h"
 #include "../storage/aof_manager.h"
@@ -19,6 +18,7 @@
 #include "../config.h"
 #include "room.h"
 #include "hlc.h"
+#include "../io/event_loop.h"
 
 class Database {
 private:
@@ -40,6 +40,7 @@ private:
     static constexpr const char* MISCONF =
         "-MISCONF Errors writing to the AOF file, write commands are refused until it can be written\r\n";
     static constexpr long long ROOM_IDLE_MS = 10000;
+    io::EventLoop& loop_;
     uint32_t local_node_id;     // SOMNIUM_NODE_ID: versiunea CRDT a scrierilor locale
     hlc::Clock clock_;          // versiunile scrierilor locale (thread-ul de comenzi)
 
@@ -101,23 +102,13 @@ private:
     void apply_record(const AofRecord& rec, const std::string& command, Room& room); // room_mutex prins
 
     // PER-10: un checkpoint trece pe un segment nou, apoi salveaza pe rand camerele active cu
-    // scrieri neacoperite: imaginea in memorie aici, pe thread-ul de comenzi, in felii
-    // (PER-11), iar scrierea pe alt thread. La sfarsit se sterg segmentele de care nu mai are nevoie nimeni. O camera
-    // care nu s-a putut salva nu sterge nimic, iar jurnalul ei ramane.
+    // scrieri neacoperite: imaginea in memorie, in felii (PER-11), apoi scrierea ei prin ring. La
+    // sfarsit se sterg segmentele de care nu mai are nevoie nimeni. O camera care nu s-a putut
+    // salva nu sterge nimic, iar jurnalul ei ramane.
     bool start_checkpoint();
-    void queue_uncovered();             // camerele active cu scrieri neacoperite
-    void write_image();                 // imaginea completa pleaca spre disc; room_mutex prins
-    void finish_image();
-    uint64_t uncovered_segment();       // cel mai vechi segment cu scrieri neacoperite
-    bool checkpoint_ = false;           // in curs; toate, doar thread-ul de comenzi
-    bool checkpoint_failed_ = false;
-    uint64_t checkpoint_bytes_ = 0;
-    std::vector<std::shared_ptr<Room>> to_image_;
-    std::shared_ptr<Room> imaged_;      // camera a carei imagine se copiaza sau se scrie acum
-    std::optional<SnapshotImage> image_; // cat se copiaza
-    std::chrono::steady_clock::time_point slice_end_; // cand s-a oprit ultima felie
-    LogPosition image_position_;
-    std::future<bool> image_written_;
+    io::Job checkpoint();         // de dupa trecerea pe segmentul nou
+    uint64_t uncovered_segment(); // cel mai vechi segment cu scrieri neacoperite
+    bool checkpoint_ = false;     // in curs; doar thread-ul de comenzi
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.
@@ -175,7 +166,7 @@ public:
     // capul de output al unui client autentificat: un raspuns mai mare l-ar deconecta oricum
     static constexpr size_t MAX_REPLY = 32ull * 1024 * 1024;
 
-    explicit Database(const Config& cfg);
+    Database(const Config& cfg, io::EventLoop& loop);
     ~Database();
 
     void set_client_room(int client_fd, const std::string& room_name);
@@ -192,16 +183,14 @@ public:
     // scrie in AOF mutatiile executate de la ultimul apel (group commit); cine trimite
     // raspunsuri il cheama inaintea lor
     void flush_aof() { aof.flush(); }
-    void start_sync(io::EventLoop& loop) { aof.sync_loop(loop); }
 
     // versiunea pana la care toate scrierile locale sunt deja in AOF (pentru REPLFRONTIER)
     const std::atomic<uint64_t>& replication_frontier() const { return frontier_; }
     std::atomic<uint64_t>& replication_needed() { return aof.peers_need; }
 
-    // avanseaza checkpoint-ul in curs, sau porneste unul cand jurnalul a crescut destul; bucla de
-    // evenimente il cheama intre comenzi, dupa flush_aof(). wait: asteapta scrierea (pornirea).
-    // true = mai are de copiat, deci bucla nu asteapta alt eveniment
-    bool checkpoint_step(bool wait = false);
+    // porneste un checkpoint cand jurnalul a crescut destul; bucla de evenimente il cheama
+    // intre comenzi, dupa flush_aof()
+    void checkpoint_if_due();
 
     void hibernate_inactive_rooms();
     void clean_expired_keys();

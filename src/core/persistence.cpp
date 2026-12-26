@@ -7,23 +7,13 @@
 
 bool Database::start_checkpoint() {
     if (!aof.rotate(clock_.next(get_current_time_ms(), 0))) return false;
-    queue_uncovered();
+    checkpoint();
     return true;
 }
 
 std::string Database::handle_rewriteaof() {
     if (checkpoint_) return "-ERR checkpoint already in progress\r\n";
     return start_checkpoint() ? "+Background checkpoint started\r\n" : "-ERR checkpoint failed, AOF kept\r\n";
-}
-
-void Database::queue_uncovered() {
-    checkpoint_ = true;
-    checkpoint_failed_ = false;
-    checkpoint_bytes_ = 0;
-    std::shared_lock rooms_lock(rooms_mutex);
-    for (const auto& [name, room] : rooms) {
-        if (room->state != RoomState::Sleeping && room->first_uncovered != UINT64_MAX) to_image_.push_back(room);
-    }
 }
 
 uint64_t Database::uncovered_segment() {
@@ -33,85 +23,80 @@ uint64_t Database::uncovered_segment() {
     return oldest;
 }
 
-void Database::write_image() {
-    Room& room = *imaged_;
-    room.image = nullptr;
-    checkpoint_bytes_ += image_->size();
-    image_position_ = image_->position();
-    if (!EvictionManager::open(room)) {
-        checkpoint_failed_ = true;
-        room.imaging = false;
-        imaged_.reset();
-    } else {
+void Database::checkpoint_if_due() {
+    if (checkpoint_) return;
+    if (aof.release_due()) aof.release_segments(uncovered_segment());
+    if (aof.checkpoint_due()) start_checkpoint();
+}
+
+io::Job Database::checkpoint() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    checkpoint_ = true;
+    bool ok = true;
+    uint64_t bytes = 0;
+    std::vector<std::shared_ptr<Room>> uncovered;
+    {
+        std::shared_lock rooms_lock(rooms_mutex);
+        for (const auto& [name, room] : rooms) {
+            if (room->state != RoomState::Sleeping && room->first_uncovered != UINT64_MAX) uncovered.push_back(room);
+        }
+    }
+    if (uncovered.empty()) co_await loop_.yield(); // nimic nu se sterge in mijlocul comenzii care l-a pornit
+
+    for (const std::shared_ptr<Room>& room : uncovered) {
+        std::optional<SnapshotImage> image;
+        bool opened = false;
+        for (bool copied = false; !copied;) {
+            const std::chrono::nanoseconds slice = co_await loop_.yield();
+            std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
+            if (!room_lock) { // ocupata de watchdog (hibernare): bucla nu asteapta I/O
+                co_await loop_.sleep(1ms);
+                continue;
+            }
+            if (!image) {
+                if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) break; // a hibernat intre timp
+                // tot ce are camera in jurnal e deja in starea ei
+                room->logged = aof.position();
+                room->imaging = true;
+                room->image = &image.emplace(room->logged);
+            }
+            // o felie prea scurta n-ar ajunge din urma o tabela care tot creste: copierea ei s-ar
+            // relua la nesfarsit
+            const auto start = Clock::now();
+            do copied = image->step(*room, watermark_);
+            while (!copied && Clock::now() - start < slice);
+            if (copied) {
+                room->image = nullptr;
+                opened = EvictionManager::open(*room);
+            }
+        }
+        if (!image) continue;
+
+        bytes += image->size();
+        bool saved = false;
         // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
-        image_written_ = std::async(std::launch::async, [name = room.name, image = std::move(*image_), fd = room.cold.fd,
-                                                         delay = snapshot_delay_ms_]() mutable {
-            return SnapshotManager::write_image(name, std::move(image), fd, delay);
-        });
-    }
-    image_.reset();
-}
+        if (opened) saved = co_await SnapshotManager::write_image(loop_, room->name, *image, room->cold.fd, snapshot_delay_ms_);
 
-void Database::finish_image() {
-    const bool ok = image_written_.get();
-    const std::shared_ptr<Room> room = std::move(imaged_);
-    std::lock_guard room_lock(room->room_mutex);
-    room->imaging = false;
-    if (!ok) {
-        checkpoint_failed_ = true;
-        return;
+        std::lock_guard room_lock(room->room_mutex); // imaging: watchdog-ul il tine cel mult o felie
+        room->imaging = false;
+        if (!saved) {
+            ok = false;
+            continue;
+        }
+        EvictionManager::saved(*room);
+        // scrierile de dupa imagine sunt cel mai devreme in segmentul ei
+        room->first_uncovered = room->logged > image->position() ? image->position().segment : UINT64_MAX;
     }
-    EvictionManager::saved(*room);
-    // scrierile de dupa imagine sunt cel mai devreme in segmentul ei
-    room->first_uncovered = room->logged > image_position_ ? image_position_.segment : UINT64_MAX;
-}
 
-bool Database::checkpoint_step(const bool wait) {
-    if (!checkpoint_) {
-        if (aof.release_due()) aof.release_segments(uncovered_segment());
-        if (!aof.checkpoint_due() || !start_checkpoint()) return false;
-    }
-    if (image_written_.valid()) {
-        if (!wait && image_written_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-        finish_image();
-    }
-    while (image_ || !to_image_.empty()) {
-        const std::shared_ptr<Room> room = image_ ? imaged_ : to_image_.back();
-        // ocupata de watchdog (hibernare): bucla nu asteapta I/O, reincearca la pasul urmator
-        const std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
-        if (!room_lock) return false;
-        if (!image_) {
-            to_image_.pop_back();
-            if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) continue; // a hibernat intre timp
-            // tot ce are camera in jurnal e deja in starea ei
-            room->logged = aof.position();
-            room->imaging = true;
-            imaged_ = room;
-            room->image = &image_.emplace(room->logged);
-            slice_end_ = std::chrono::steady_clock::now();
-        }
-        // cel putin o felie. Dupa o iteratie cu multe comenzi (pana la 8192 de client), cat au durat
-        // ele, pana la 5 ms, sau un sfert daca au durat mult: altfel jurnalul ar creste mai repede
-        // decat avanseaza copierea, iar o tabela care tot creste ar relua-o la nesfarsit
-        const auto start = std::chrono::steady_clock::now();
-        const auto busy = start - slice_end_;
-        const auto share = std::max(std::min<std::chrono::nanoseconds>(busy, std::chrono::milliseconds(5)), busy / 4);
-        while (!image_->step(*room, watermark_)) {
-            slice_end_ = std::chrono::steady_clock::now();
-            if (slice_end_ - start >= share) return true;
-        }
-        write_image();
-        if (image_written_.valid()) return false;
-    }
     checkpoint_ = false;
-    if (checkpoint_failed_) {
+    if (!ok) {
         printf("Checkpoint esuat; niciun segment AOF nu se sterge\n");
-        return false;
+        co_return;
     }
-    aof.checkpointed(checkpoint_bytes_);
+    aof.checkpointed(bytes);
     aof.release_segments(uncovered_segment());
-    printf("Checkpoint terminat (%llu octeti)\n", static_cast<unsigned long long>(checkpoint_bytes_));
-    return false;
+    printf("Checkpoint terminat (%llu octeti)\n", static_cast<unsigned long long>(bytes));
 }
 
 void Database::replay_record(const AofRecord& rec, const LogPosition end) {
