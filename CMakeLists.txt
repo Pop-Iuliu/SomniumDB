@@ -21,6 +21,7 @@ add_executable(Redis main.cpp
         src/config.cpp
         src/io/event_loop.h
         src/io/event_loop.cpp
+        src/io/task.h
         src/net/connection.h
         src/net/connection.cpp
         src/net/auth.h
@@ -40,6 +41,8 @@ add_executable(Redis main.cpp
         src/core/room.h
         src/server/metrics.h
         src/server/metrics.cpp
+        src/server/exporter.h
+        src/server/exporter.cpp
         src/server/server.h
         src/server/server.cpp
         src/server/watchdog.h

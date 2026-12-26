@@ -136,7 +136,7 @@ docker-compose up -d
 Ensure your system meets the following requirements:
 
 * **OS:** Linux Kernel 5.5+ (`io_uring` with accept support)
-* **Compiler:** C++20 compliant compiler (GCC 10+ or Clang 10+)
+* **Compiler:** C++20 compiler with coroutine support (tested with GCC 13 and 15)
 * **Build Tools:** CMake 3.20+
 * **Libraries:** `liburing` and OpenSSL 3 (`sudo apt install liburing-dev libssl-dev` on Debian/Ubuntu)
 

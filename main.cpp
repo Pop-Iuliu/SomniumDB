@@ -14,11 +14,11 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#include "src/server/metrics.h"
 #include "src/core/database.h"
 #include "src/config.h"
 #include "src/io/event_loop.h"
 #include "src/net/connection.h"
+#include "src/server/exporter.h"
 #include "src/server/server.h"
 #include "src/server/watchdog.h"
 #include "src/storage/replicator.h"
@@ -81,7 +81,7 @@ int main() {
     if (!load_tls(cfg, tls)) return 1;
     net::init(cfg, tls);
 
-    if (cfg.metrics) start_prometheus_exporter(9090, cfg.metrics_bind);
+    const int metrics_fd = cfg.metrics ? listen_metrics(9090, cfg.metrics_bind) : -1;
     signal(SIGPIPE, SIG_IGN);
     // o limita de marime a fisierelor (ulimit -f, LimitFSIZE=) ar omori procesul la fiecare
     // pornire cand AOF-ul o atinge; ignorat, write() da EFBIG, tratat ca orice scriere esuata
@@ -121,6 +121,7 @@ int main() {
 
     Server server(cfg, db, loop, listen_fd);
     server.arm_listener();
+    if (metrics_fd >= 0) serve_metrics(loop, metrics_fd);
 
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(db);

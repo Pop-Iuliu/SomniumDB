@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sys/socket.h>
@@ -31,6 +32,36 @@ bool EventLoop::poll(const int fd, const unsigned events, Completion& done) {
     io_uring_prep_poll_add(sqe, fd, events);
     io_uring_sqe_set_data(sqe, &done);
     return true;
+}
+
+// Corutinele ruleaza dupa ce wait() a golit coada de trimitere si sunt cateva, deci loc e
+// mereu. Fara el, corutina ar ramane suspendata pentru totdeauna.
+void EventLoop::must(const bool queued) {
+    if (queued) return;
+    std::cerr << "io_uring: coada plina pentru o corutina\n";
+    abort();
+}
+
+io_uring_sqe* EventLoop::sqe() {
+    io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+    must(sqe != nullptr);
+    return sqe;
+}
+
+void EventLoop::poll(const int fd, const unsigned events, __kernel_timespec& timeout, Completion& done) {
+    io_uring_sqe* poll = sqe();
+    io_uring_prep_poll_add(poll, fd, events);
+    io_uring_sqe_set_data(poll, &done);
+    poll->flags |= IOSQE_IO_LINK;
+    io_uring_sqe* limit = sqe();
+    io_uring_prep_link_timeout(limit, &timeout, 0);
+    io_uring_sqe_set_data(limit, nullptr); // rezultatul conteaza doar prin poll
+}
+
+void EventLoop::timer(__kernel_timespec& time, Completion& done) {
+    io_uring_sqe* timer = sqe();
+    io_uring_prep_timeout(timer, &time, 0, 0);
+    io_uring_sqe_set_data(timer, &done);
 }
 
 bool EventLoop::wait(const std::function<void()>& rearm, const bool block) {
@@ -63,7 +94,7 @@ bool EventLoop::wait(const std::function<void()>& rearm, const bool block) {
         count++;
         auto* done = static_cast<Completion*>(io_uring_cqe_get_data(cqe));
         if (trace_) printf("[TRACE] CQE res=%d completion=%p\n", cqe->res, static_cast<void*>(done));
-        done->complete(cqe->res);
+        if (done) done->complete(cqe->res);
     }
     io_uring_cq_advance(&ring_, count);
     return true;
