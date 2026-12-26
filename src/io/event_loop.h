@@ -65,6 +65,14 @@ public:
         return Awaiter([this, ts = __kernel_timespec{time.count() / 1'000'000'000, time.count() % 1'000'000'000}](
                            Completion& done) mutable { timer(ts, done); });
     }
+    // fd trebuie sa ramana deschis pana la rezultat: kernelul il cauta abia cand ruleaza operatia
+    auto fdatasync(const int fd) {
+        return Awaiter([this, fd](Completion& done) {
+            io_uring_sqe* s = sqe();
+            io_uring_prep_fsync(s, fd, IORING_FSYNC_DATASYNC);
+            io_uring_sqe_set_data(s, &done);
+        });
+    }
 
     // Trimite ce e in coada, asteapta cel mult o secunda (deloc cu block = false) si
     // cheama ce s-a terminat.

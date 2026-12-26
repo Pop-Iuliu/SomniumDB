@@ -192,6 +192,7 @@ public:
     // scrie in AOF mutatiile executate de la ultimul apel (group commit); cine trimite
     // raspunsuri il cheama inaintea lor
     void flush_aof() { aof.flush(); }
+    void start_sync(io::EventLoop& loop) { aof.sync_loop(loop); }
 
     // versiunea pana la care toate scrierile locale sunt deja in AOF (pentru REPLFRONTIER)
     const std::atomic<uint64_t>& replication_frontier() const { return frontier_; }

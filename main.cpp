@@ -122,6 +122,7 @@ int main() {
     Server server(cfg, db, loop, listen_fd);
     server.arm_listener();
     if (metrics_fd >= 0) serve_metrics(loop, metrics_fd);
+    db.start_sync(loop);
 
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(db);

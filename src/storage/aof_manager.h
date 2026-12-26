@@ -2,16 +2,16 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include "../config.h"
 #include "../core/record.h"
+#include "../io/task.h"
 #include "aof_files.h"
+
+namespace io { class EventLoop; }
 
 // O mutatie persistata: comanda tintita intr-o camera plus starea REZULTATA.
 // Meta-informatia (expirare absoluta, timestamp CRDT, nod) calatoreste cu
@@ -40,7 +40,7 @@ class AOFManager {
 public:
     // Politica de durabilitate (SOMNIUM_AOF_SYNC):
     //   always   - fdatasync dupa fiecare comanda, inainte de ack (durabilitate maxima, lent)
-    //   everysec - fdatasync pe un thread dedicat, la intervalul tinta
+    //   everysec - fdatasync prin ring (sync_loop), la intervalul tinta
     //              SOMNIUM_AOF_SYNC_INTERVAL_MS (implicit 1000). Nu e o fereastra
     //              stricta de o secunda: daca fdatasync depaseste intervalul, pierderea
     //              posibila creste si overrun-ul apare in metrici
@@ -132,6 +132,9 @@ public:
     // un peer a primit intre timp segmente pastrate pentru el
     bool release_due() const { return oldest_kept_ < peers_need.load(std::memory_order_relaxed); }
 
+    // everysec: sincronizeaza la fiecare interval ce s-a scris; fara efect la celelalte politici
+    io::Job sync_loop(io::EventLoop& loop);
+
     bool healthy() const { return healthy_ && !sync_lost(); }
     SyncPolicy policy() const { return sync_policy_; }
     const char* policy_name() const;
@@ -143,10 +146,6 @@ private:
     uint64_t clock_ = 0;   // headerul primului segment, daca se creeaza abia la o reincercare
     std::string pending_;  // inregistrari codate, inca nescrise (group commit)
     SyncPolicy sync_policy_;
-    std::mutex mutex_;
-    std::condition_variable sync_cv_;
-    std::thread sync_thread_;
-    bool sync_stop_ = false;
     // generatia creste la fiecare inlocuire a fd-ului. O sincronizare pornita pe
     // generatia veche nu are voie sa marcheze generatia noua ca durabila.
     uint64_t generation_ = 0;
@@ -154,8 +153,7 @@ private:
     long long last_sync_epoch_ms_ = 0;
     long long sync_interval_ms_;
     int sync_delay_ms_; // SOMNIUM_AOF_SYNC_DELAY_MS: intarziere de test in fdatasync
-    std::chrono::steady_clock::time_point next_attempt_{};
-    std::atomic<bool> healthy_{true}; // citit fara mutex de thread-ul de comenzi
+    std::atomic<bool> healthy_{true};
     // Dupa un fdatasync esuat, Linux poate sa fi aruncat paginile murdare, iar urmatorul reuseste
     // fara ele. Datele mai sunt in RAM: un checkpoint reusit, inceput dupa esec, le salveaza.
     std::atomic<uint64_t> failed_syncs_{0};
@@ -164,7 +162,7 @@ private:
     std::chrono::steady_clock::time_point next_save_{};
     bool sync_lost() const { return failed_syncs_ != saved_failures_; }
     bool retried_ = false; // writable() a reincercat deja lotul de la ultimul flush
-    bool failure_logged_ = false; // eroarea curenta e deja in log (report_locked)
+    bool failure_logged_ = false; // eroarea curenta e deja in log (report)
     bool needs_checkpoint_ = false;
     std::vector<std::string> corrupt_; // fisierele neredate de recovery: release_segments le pastreaza
     std::atomic<uint64_t> size_{0}; // octetii buni ai segmentului curent
@@ -176,18 +174,13 @@ private:
 
     uint64_t total_bytes() const { return closed_bytes_ + size_.load(std::memory_order_relaxed); }
     void publish_sizes() const;
-    void publish_sync_locked() const; // presupune mutex_ prins
+    void publish_sync() const;
     bool replaying_ = true;
 
     static long long now_ms();
-    bool sync_fd_delayed(int fd) const;
-    bool sync_locked(int fd); // fdatasync sub mutex; doar always si pornirea
-    void note_append_wait(std::chrono::steady_clock::time_point start) const;
-    void bump_generation_locked();
-    void sync_worker();
-    void stop_sync_worker();
-    bool open_locked();  // deschide fd_; presupune mutex_ prins
-    bool next_segment_locked(uint64_t clock); // presupune mutex_ prins
+    bool sync_now(); // fdatasync pe loc; doar always
+    bool open_segment(); // deschide fd_
+    bool next_segment(uint64_t clock);
     uint64_t oldest_kept_ = UINT64_MAX; // primul segment pastrat pentru un peer; UINT64_MAX = niciunul
-    void report_locked(const char* what); // logheaza eroarea, o data pana la o scriere reusita
+    void report(const char* what); // logheaza eroarea, o data pana la o scriere reusita
 };

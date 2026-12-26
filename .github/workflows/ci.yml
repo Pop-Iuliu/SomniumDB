@@ -92,7 +92,7 @@ jobs:
       - name: Instaleaza clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-rt-18-dev
+          sudo apt-get install -y clang libclang-rt-18-dev liburing-dev
 
       # SEC-10: parserele RESP citesc octeti direct de la straini
       - name: Fuzz parserele RESP (60 s)
@@ -114,7 +114,7 @@ jobs:
             tests/fuzz_commands.cpp src/core/database.cpp src/core/commands.cpp src/core/crdt.cpp \
             src/core/persistence.cpp src/core/rooms.cpp src/core/pubsub.cpp src/server/metrics.cpp \
             src/storage/aof_manager.cpp src/storage/snapshot_manager.cpp src/storage/eviction_manager.cpp \
-            -o fuzz_commands
+            src/io/event_loop.cpp -luring -o fuzz_commands
           ./fuzz_commands -max_total_time=60 -close_fd_mask=1 # stdout: logurile serverului
 
   benchmark:

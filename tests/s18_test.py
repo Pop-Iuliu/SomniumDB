@@ -1,4 +1,4 @@
-"""S18 "operational": fdatasync everysec in afara lock-ului de append.
+"""S18 "operational": fdatasync everysec nu tine comenzile pe loc.
 
 Verifica: o intarziere injectata in fdatasync nu se mosteneste de SET sub
 everysec; octetii scrisi in timpul sincronizarii raman pending pana la
@@ -46,14 +46,13 @@ def sec_everysec_does_not_block_append(check):
                     c.cmd("SET", "during", "v")
                     lat = time.time() - t0
                     m = metrics()
-                    caught = (lat, m.get("db_aof_pending_bytes", 0), m.get("db_aof_append_lock_waits_slow", 0))
+                    caught = (lat, m.get("db_aof_pending_bytes", 0))
                     break
                 time.sleep(0.005)
-            if caught and caught[0] < 0.15 and caught[1] > 0 and caught[2] == 0:
+            if caught and caught[0] < 0.15 and caught[1] > 0:
                 break
         check("SET in timpul fdatasync nu mosteneste intarzierea de 250ms",
               caught is not None and caught[0] < 0.15, caught)
-        check("lock-ul de append nu a fost tinut peste 50ms", caught is not None and caught[2] == 0, caught)
         check("scrierea din timpul sync ramane pending", caught is not None and caught[1] > 0, caught)
         check("pending se acopera la sincronizarea urmatoare",
               wait_until(lambda: metrics().get("db_aof_pending_bytes") == 0, 3, interval=0.02), metrics())
