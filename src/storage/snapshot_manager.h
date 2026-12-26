@@ -7,6 +7,9 @@
 #include "../core/record.h"
 #include "../core/pool_allocator.h"
 #include "../core/room.h"
+#include "../io/task.h"
+
+namespace io { class EventLoop; }
 
 // Snapshot-ul unei camere e un checkpoint: spune pana unde acopera jurnalul, deci pornirea
 // sare inregistrarile de dinainte si nu incarca o camera adormita. Format (v3), intregi
@@ -43,10 +46,11 @@ public:
     // Doar suma headerului e verificata aici; restul, la incarcarea camerei
     static std::vector<std::pair<std::string, LogPosition>> list();
 
-    // PER-10: checkpoint-ul unei camere active, pe alt thread: valorile cold pe disc (cold_fd,
+    // PER-10: checkpoint-ul unei camere active, prin ring: valorile cold pe disc (cold_fd,
     // -1 = niciuna), apoi snapshot-ul. false = snapshot-ul vechi ramane. Imaginea se
-    // elibereaza tot acolo.
-    static bool write_image(const std::string& room_name, SnapshotImage image, int cold_fd, int delay_ms);
+    // elibereaza pe masura ce se scrie. Argumentele traiesc pana la rezultat.
+    static io::Task<bool> write_image(io::EventLoop& loop, const std::string& room_name, SnapshotImage& image,
+                                      int cold_fd, int delay_ms);
 
     // true = snapshot validat (write+fsync+close+rename) si inregistrarile
     // eliberate. false = persistenta a esuat: inregistrarile raman in RAM.

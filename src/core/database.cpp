@@ -17,8 +17,9 @@ long long Database::get_current_time_ms() const {
     ).count() + clock_offset_ms_;
 }
 
-Database::Database(const Config& cfg)
-    : local_node_id(cfg.node_id),
+Database::Database(const Config& cfg, io::EventLoop& loop)
+    : loop_(loop),
+      local_node_id(cfg.node_id),
       peer_count_(cfg.peers.size()), // aceeasi lista ca replicatorul (REF-2)
       max_clock_offset_ms(cfg.max_clock_offset_ms),
       max_rooms_(cfg.max_rooms),
@@ -47,8 +48,11 @@ Database::Database(const Config& cfg)
     // 3) dupa un AOF vechi (v1/v2) sau corupt, toata starea trece in snapshot-uri. Esecul opreste
     //    pornirea: segmentele de dupa un fisier corupt nu s-ar reda niciodata
     if (aof.needs_checkpoint()) {
-        if (opened) queue_uncovered();
-        while (checkpoint_) checkpoint_step(true);
+        if (opened) checkpoint();
+        while (checkpoint_) { // serverul nu asculta inca, deci bucla nu are clienti
+            loop_.wait([] {}, true);
+            loop_.slices();
+        }
         if (aof.needs_checkpoint()) {
             fprintf(stderr, "AOF: checkpoint-ul de la pornire a esuat; pornirea e refuzata, jurnalul ramane neatins\n");
             fflush(stdout);
@@ -58,6 +62,7 @@ Database::Database(const Config& cfg)
         aof.release_segments(uncovered_segment()); // un crash inainte de stergeri
     }
     frontier_ = clock; // tot istoricul redat e deja in AOF
+    aof.sync_loop(loop_);
 }
 
 Database::~Database() = default;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <sys/socket.h>
+#include <utility>
 
 namespace io {
 
@@ -64,10 +65,16 @@ void EventLoop::timer(__kernel_timespec& time, Completion& done) {
     io_uring_sqe_set_data(timer, &done);
 }
 
-bool EventLoop::wait(const std::function<void()>& rearm, const bool block) {
+void EventLoop::slices() {
+    // una care cedeaza din nou asteapta iteratia urmatoare
+    for (const auto waiter : std::exchange(yielded_, {})) waiter.resume();
+}
+
+bool EventLoop::wait(const std::function<void()>& rearm, bool block) {
+    block = block && yielded_.empty();
     io_uring_cqe* cqe = nullptr;
     int ret;
-    if (first_wait_) {
+    if (first_wait_ && block) {
         // prima asteptare: cu timeout - pe acest kernel am vazut CQE-ul
         // de listener pierdut la pornire (poll/accept armat corect,
         // conexiune in coada, si totusi nimic). La timeout re-submittm.

@@ -1,6 +1,7 @@
 #include "snapshot_manager.h"
 #include "fs_util.h"
 #include "../core/hlc.h"
+#include "../io/event_loop.h"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -205,12 +206,11 @@ bool SnapshotManager::parse(const std::string_view data, Room& room, PoolAllocat
 namespace {
     // Fisierul temporar al unui snapshot: scriere cu suma de control din mers, apoi
     // fdatasync + close + rename. Dupa prima eroare nu mai scrie nimic, iar commit() e false.
+    // Pe loc sau, cu un EventLoop, prin ring.
     class SnapshotFile {
     public:
-        // delay_ms (SOMNIUM_SNAPSHOT_DELAY_MS): testele vad ca nimic altceva nu asteapta dupa snapshot
-        SnapshotFile(const std::string& room_name, const int delay_ms)
+        explicit SnapshotFile(const std::string& room_name)
             : name(room_name), path(snapshot_path(room_name)), tmp(path + ".tmp") {
-            if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
             fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd < 0) fail("nu pot crea fisierul temporar");
         }
@@ -221,26 +221,68 @@ namespace {
             if (!fsutil::write_all(fd, data.data(), data.size())) fail("scriere esuata");
         }
 
+        io::Task<bool> write(io::EventLoop& loop, std::string_view data) {
+            sum = SnapshotManager::checksum(data, sum);
+            const bool complete = co_await put(loop, data);
+            co_return complete;
+        }
+
         bool commit() {
             const uint64_t total = sum;
             write({reinterpret_cast<const char*>(&total), sizeof(total)});
             if (ok && !fsutil::sync_fd(fd)) fail("fdatasync a esuat");
-            if (fd >= 0 && ::close(fd) != 0 && ok) fail("close esuat");
-            // rename atomic, dar VALIDAT: daca esueaza, inregistrarile raman in RAM
-            if (ok && ::rename(tmp.c_str(), path.c_str()) != 0) fail("rename esuat");
-            if (ok) fsutil::sync_dir();
-            else if (fd >= 0) ::unlink(tmp.c_str());
-            return ok;
+            if (!publish()) return false;
+            fsutil::sync_dir();
+            return true;
+        }
+
+        // `rest`: ce a ramas de scris; pleaca intr-o singura scriere cu suma
+        io::Task<bool> commit(io::EventLoop& loop, std::string rest) {
+            sum = SnapshotManager::checksum(rest, sum);
+            rest.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
+            const bool complete = co_await put(loop, rest);
+            if (complete) {
+                const int synced = co_await loop.fdatasync(fd);
+                if (synced < 0) fail("fdatasync a esuat", -synced);
+            }
+            if (!publish()) co_return false;
+            if (const int dir = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { // ca sync_dir()
+                co_await loop.fsync(dir);
+                ::close(dir);
+            }
+            co_return true;
         }
 
     private:
         std::string name, path, tmp;
         int fd = -1;
         uint64_t sum = SnapshotManager::checksum({});
+        uint64_t written = 0; // doar prin ring
         bool ok = true;
 
-        void fail(const char* what) {
-            fprintf(stderr, "Snapshot '%s': %s: %s\n", name.c_str(), what, strerror(errno));
+        io::Task<bool> put(io::EventLoop& loop, std::string_view data) {
+            while (ok && !data.empty()) {
+                const int n = co_await loop.write(fd, data, written);
+                if (n > 0) {
+                    data.remove_prefix(static_cast<size_t>(n));
+                    written += static_cast<uint64_t>(n);
+                } else if (n != -EINTR) {
+                    fail("scriere esuata", n < 0 ? -n : EIO);
+                }
+            }
+            co_return ok;
+        }
+
+        bool publish() {
+            if (fd >= 0 && ::close(fd) != 0 && ok) fail("close esuat");
+            // rename atomic, dar VALIDAT: daca esueaza, inregistrarile raman in RAM
+            if (ok && ::rename(tmp.c_str(), path.c_str()) != 0) fail("rename esuat");
+            if (!ok && fd >= 0) ::unlink(tmp.c_str());
+            return ok;
+        }
+
+        void fail(const char* what, const int error = errno) {
+            fprintf(stderr, "Snapshot '%s': %s: %s\n", name.c_str(), what, strerror(error));
             ok = false;
         }
     };
@@ -321,20 +363,37 @@ bool SnapshotImage::step(const Room& room, const uint64_t watermark) {
     return true;
 }
 
-bool SnapshotManager::write_image(const std::string& room_name, const SnapshotImage image, const int cold_fd,
-                                  const int delay_ms) {
-    if (cold_fd >= 0 && !fsutil::sync_fd(cold_fd)) return false;
-    SnapshotFile file(room_name, delay_ms);
-    file.write(image.header_);
-    for (const auto* section : {&image.keys_, &image.cold_, &image.tombs_}) {
-        for (const std::string& chunk : section->chunks) file.write(chunk);
+io::Task<bool> SnapshotManager::write_image(io::EventLoop& loop, const std::string& room_name, SnapshotImage& image,
+                                            const int cold_fd, const int delay_ms) {
+    if (cold_fd >= 0) {
+        const int synced = co_await loop.fdatasync(cold_fd);
+        if (synced < 0) co_return false;
     }
-    return file.commit();
+    if (delay_ms > 0) co_await loop.sleep(std::chrono::milliseconds(delay_ms));
+    SnapshotFile file(room_name);
+    std::string batch = std::move(image.header_);
+    size_t full = 1 << 20;
+    for (auto* section : {&image.keys_, &image.cold_, &image.tombs_}) {
+        for (std::string& chunk : section->chunks) {
+            batch += chunk;
+            chunk = {};
+            if (batch.size() < full) continue;
+            co_await file.write(loop, batch);
+            batch.clear();
+            // suma de control tine bucla ocupata ~1 ms pe MB
+            const std::chrono::nanoseconds slice = co_await loop.yield();
+            full = std::max<size_t>(1, slice / std::chrono::milliseconds(1)) << 20;
+        }
+    }
+    const bool saved = co_await file.commit(loop, std::move(batch));
+    co_return saved;
 }
 
 bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, const uint64_t watermark,
                                      const int delay_ms) {
-    SnapshotFile file(room.name, delay_ms);
+    // testele vad ca nimic altceva nu asteapta dupa snapshot
+    if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    SnapshotFile file(room.name);
     // in bucati: putine syscall-uri, fara tampon de marimea intregii camere in memorie
     std::string buf = header(room.logged, watermark, room.cold.generation, room.keys.size(), room.cold.index.size(),
                              room.tombstones.size());
