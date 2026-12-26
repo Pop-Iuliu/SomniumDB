@@ -2,6 +2,7 @@
 #include "aof_files.h"
 #include "fs_util.h"
 #include "../core/resp.h"
+#include "../io/event_loop.h"
 #include "../server/metrics.h"
 #include <algorithm>
 #include <cstdio>
@@ -75,12 +76,7 @@ AOFManager::AOFManager(const Config& cfg)
       sync_interval_ms_(cfg.aof_sync_interval_ms),
       sync_delay_ms_(cfg.aof_sync_delay_ms),
       rewrite_min_(cfg.aof_rewrite_min_bytes),
-      backlog_(cfg.repl_backlog_bytes) {
-    next_attempt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(sync_interval_ms_);
-    if (sync_policy_ == SyncPolicy::Everysec) {
-        sync_thread_ = std::thread([this] { sync_worker(); });
-    }
-}
+      backlog_(cfg.repl_backlog_bytes) {}
 
 void AOFManager::publish_sizes() const {
     global_metrics.aof_bytes.store(total_bytes(), std::memory_order_relaxed);
@@ -89,8 +85,6 @@ void AOFManager::publish_sizes() const {
 
 AOFManager::~AOFManager() {
     flush();
-    stop_sync_worker();
-    std::lock_guard lock(mutex_);
     if (fd_ >= 0) {
         if (sync_policy_ != SyncPolicy::Off && size_.load(std::memory_order_relaxed) > synced_) {
             fsutil::sync_fd(fd_);
@@ -155,7 +149,7 @@ void AOFManager::encode(std::string& out, const std::string& room, const std::ve
     out.resize(static_cast<size_t>(p - out.data()));
 }
 
-void AOFManager::publish_sync_locked() const {
+void AOFManager::publish_sync() const {
     const uint64_t size = size_.load(std::memory_order_relaxed);
     global_metrics.aof_synced_bytes.store(synced_, std::memory_order_relaxed);
     global_metrics.aof_pending_bytes.store(size > synced_ ? size - synced_ : 0, std::memory_order_relaxed);
@@ -164,28 +158,13 @@ void AOFManager::publish_sync_locked() const {
                                                 std::memory_order_relaxed);
 }
 
-void AOFManager::note_append_wait(const std::chrono::steady_clock::time_point start) const {
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - start).count();
-    global_metrics.aof_append_lock_wait_us.store(static_cast<uint64_t>(us < 0 ? 0 : us), std::memory_order_relaxed);
-    if (us >= 50000) global_metrics.aof_append_lock_waits_slow.fetch_add(1, std::memory_order_relaxed);
-}
-
-void AOFManager::bump_generation_locked() {
-    ++generation_;
-}
-
-bool AOFManager::sync_fd_delayed(const int fd) const {
-    if (sync_delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sync_delay_ms_));
-    for (;;) {
-        if (::fdatasync(fd) == 0) return true;
-        if (errno != EINTR) return false;
-    }
-}
-
-bool AOFManager::sync_locked(const int fd) {
+bool AOFManager::sync_now() {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!sync_fd_delayed(fd)) {
+    if (sync_delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sync_delay_ms_));
+    int result;
+    do result = ::fdatasync(fd_);
+    while (result != 0 && errno == EINTR);
+    if (result != 0) {
         healthy_ = false;
         fprintf(stderr, "AOF: fdatasync a esuat: %s (persistenta suspecta!)\n", strerror(errno));
         return false;
@@ -194,76 +173,56 @@ bool AOFManager::sync_locked(const int fd) {
         std::chrono::steady_clock::now() - t0).count();
     global_metrics.aof_sync_duration_us.store(static_cast<uint64_t>(dur_us < 0 ? 0 : dur_us), std::memory_order_relaxed);
     last_sync_epoch_ms_ = now_ms();
-    if (fd == fd_) synced_ = size_.load(std::memory_order_relaxed);
-    publish_sync_locked();
+    synced_ = size_.load(std::memory_order_relaxed);
+    publish_sync();
     return true;
 }
 
-void AOFManager::stop_sync_worker() {
-    {
-        std::lock_guard lock(mutex_);
-        sync_stop_ = true;
-    }
-    sync_cv_.notify_all();
-    if (sync_thread_.joinable()) sync_thread_.join();
-}
-
-void AOFManager::sync_worker() {
-    std::unique_lock lock(mutex_);
-    while (true) {
-        if (fd_ < 0 || size_.load(std::memory_order_relaxed) <= synced_) {
-            if (sync_stop_) break;
-            sync_cv_.wait(lock, [&] {
-                return sync_stop_ || (fd_ >= 0 && size_.load(std::memory_order_relaxed) > synced_);
-            });
-            continue;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (!sync_stop_ && now < next_attempt_) {
-            sync_cv_.wait_until(lock, next_attempt_, [&] { return sync_stop_; });
-            continue;
-        }
+io::Job AOFManager::sync_loop(io::EventLoop& loop) {
+    using Clock = std::chrono::steady_clock;
+    if (sync_policy_ != SyncPolicy::Everysec) co_return;
+    const std::chrono::milliseconds interval(sync_interval_ms_);
+    for (auto next = Clock::now() + interval;;) {
+        co_await loop.sleep(std::max(next - Clock::now(), Clock::duration::zero()));
+        const auto started = Clock::now();
+        next = started + interval;
+        if (fd_ < 0 || size_.load(std::memory_order_relaxed) <= synced_) continue;
 
         const uint64_t generation = generation_;
         const uint64_t offset = size_.load(std::memory_order_relaxed);
-        const int dupfd = fd_ >= 0 ? ::fcntl(fd_, F_DUPFD_CLOEXEC, 0) : -1;
-        const auto started = std::chrono::steady_clock::now();
-        lock.unlock();
+        // un duplicat, inchis abia dupa rezultat: ring-ul cauta descriptorul cand ruleaza
+        // operatia, iar fd_ poate fi inlocuit pana atunci
+        const int fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) continue;
 
         global_metrics.aof_sync_inflight.store(1, std::memory_order_release);
-        const bool ok = dupfd >= 0 && sync_fd_delayed(dupfd);
-        const int sync_errno = errno;
-        const auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        if (dupfd >= 0) ::close(dupfd);
+        if (sync_delay_ms_ > 0) co_await loop.sleep(std::chrono::milliseconds(sync_delay_ms_));
+        int result;
+        do result = co_await loop.fdatasync(fd);
+        while (result == -EINTR);
+        ::close(fd);
+        const auto took = Clock::now() - started;
 
-        lock.lock();
         global_metrics.aof_sync_inflight.store(0, std::memory_order_release);
-        global_metrics.aof_sync_duration_us.store(static_cast<uint64_t>(dur_us < 0 ? 0 : dur_us),
-                                                  std::memory_order_relaxed);
-        if (dur_us > sync_interval_ms_ * 1000) {
-            global_metrics.aof_sync_overruns.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (dupfd >= 0 && !ok) {
+        global_metrics.aof_sync_duration_us.store(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(took).count()),
+            std::memory_order_relaxed);
+        if (took > interval) global_metrics.aof_sync_overruns.fetch_add(1, std::memory_order_relaxed);
+        if (result < 0) {
             ++failed_syncs_; // si pentru un segment inlocuit intre timp: inregistrarile lui conteaza
             fprintf(stderr, "AOF: fdatasync a esuat: %s; scrierile sunt refuzate pana la un checkpoint reusit\n",
-                    strerror(sync_errno));
-        } else if (dupfd >= 0 && generation == generation_ && offset > synced_) {
+                    strerror(-result));
+        } else if (generation == generation_ && offset > synced_) {
             // doar generatia capturata: un fd inlocuit intre timp nu marcheaza fisierul nou
             synced_ = offset;
             last_sync_epoch_ms_ = now_ms();
         }
-        publish_sync_locked();
-
-        auto next = started + std::chrono::milliseconds(sync_interval_ms_);
-        const auto finished = std::chrono::steady_clock::now();
-        if (next < finished) next = finished;
-        next_attempt_ = next;
+        publish_sync();
     }
 }
 
 // prima eroare dintr-un sir se logheaza; fiecare reincercare ar fi o linie
-void AOFManager::report_locked(const char* what) {
+void AOFManager::report(const char* what) {
     if (failure_logged_) return;
     failure_logged_ = true;
     fprintf(stderr, "AOF: %s: %s\n", what, strerror(errno));
@@ -272,12 +231,12 @@ void AOFManager::report_locked(const char* what) {
 // Creeaza segmentul urmator si trece pe el. Cel vechi devine definitiv: intreg si pe disc
 // inainte sa existe urmatorul, altfel dupa o pana de curent ar lipsi inregistrari din
 // mijlocul istoriei. Un esec lasa segmentul vechi in uz.
-bool AOFManager::next_segment_locked(const uint64_t clock) {
-    if (opened_ && fd_ < 0 && !open_locked()) return false; // taie si o inregistrare rupta
+bool AOFManager::next_segment(const uint64_t clock) {
+    if (opened_ && fd_ < 0 && !open_segment()) return false; // taie si o inregistrare rupta
     const int old = ::open(AofFile{segment_}.path().c_str(), O_RDONLY);
     // doar la pornire, fara niciun jurnal, nu exista nimic inaintea segmentului nou
     const bool durable = old >= 0 ? fsutil::sync_fd(old) : errno == ENOENT && !opened_;
-    if (!durable) report_locked("segmentul vechi nu poate fi sincronizat");
+    if (!durable) report("segmentul vechi nu poate fi sincronizat");
     if (!durable && old >= 0) ++failed_syncs_; // a doua incercare ar reusi degeaba
     if (old >= 0) ::close(old);
     if (!durable) return false;
@@ -287,7 +246,7 @@ bool AOFManager::next_segment_locked(const uint64_t clock) {
     const std::string header = encode_header(clock);
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_NOFOLLOW, 0600);
     if (fd < 0 || !fsutil::write_all(fd, header.data(), header.size()) || !fsutil::sync_fd(fd)) {
-        report_locked("nu pot crea segmentul urmator");
+        report("nu pot crea segmentul urmator");
         if (fd >= 0) {
             ::close(fd);
             ::unlink(path.c_str());
@@ -305,42 +264,41 @@ bool AOFManager::next_segment_locked(const uint64_t clock) {
     synced_ = header.size();
     last_sync_epoch_ms_ = now_ms();
     // o sincronizare in zbor pe segmentul vechi nu il marcheaza pe cel nou
-    bump_generation_locked();
+    ++generation_;
     publish_sizes();
-    publish_sync_locked();
+    publish_sync();
     return true;
 }
 
 // Prima deschidere creeaza un segment nou; dupa o scriere esuata, il redeschide pe cel
 // curent si taie ce a ajuns partial in el (replay-ul s-ar opri acolo).
-bool AOFManager::open_locked() {
-    if (!opened_) return next_segment_locked(clock_);
+bool AOFManager::open_segment() {
+    if (!opened_) return next_segment(clock_);
     // fara O_CREAT: un segment disparut nu se inlocuieste pe tacute cu unul gol
     fd_ = ::open(AofFile{segment_}.path().c_str(), O_WRONLY | O_APPEND);
     struct stat sb{};
     if (fd_ < 0 || ::fstat(fd_, &sb) != 0 ||
         (static_cast<uint64_t>(sb.st_size) > size_ && ::ftruncate(fd_, static_cast<off_t>(size_.load())) != 0)) {
-        report_locked("nu pot redeschide segmentul curent");
+        report("nu pot redeschide segmentul curent");
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
         return false;
     }
     size_ = std::min(size_.load(), static_cast<uint64_t>(sb.st_size));
     synced_ = 0; // ce a scris fd-ul vechi poate sa nu fi ajuns pe disc
-    bump_generation_locked();
+    ++generation_;
     return true;
 }
 
 bool AOFManager::open_file(const uint64_t clock) {
-    std::lock_guard lock(mutex_);
     if (fd_ >= 0) return true;
     clock_ = clock;
-    if (!open_locked()) {
+    if (!open_segment()) {
         healthy_ = false;
         return false;
     }
     if (sync_policy_ == SyncPolicy::Everysec) {
-        printf("AOF: format v4, politica durabilitate: everysec (thread dedicat, interval %lld ms)\n",
+        printf("AOF: format v4, politica durabilitate: everysec (interval %lld ms)\n",
                sync_interval_ms_);
     } else {
         printf("AOF: format v4, politica durabilitate: %s\n", policy_name());
@@ -350,7 +308,6 @@ bool AOFManager::open_file(const uint64_t clock) {
 
 bool AOFManager::append(const std::string& room_name, const std::vector<std::string>& args,
                         const long long expire_at, const uint64_t timestamp_ms, const uint32_t node_id) {
-    // pending_ si replaying_ sunt doar ale thread-ului de comenzi: fara mutex pana la flush
     if (replaying_) return false;
     encode(pending_, room_name, args, expire_at, timestamp_ms, node_id);
     // un pipeline de mutatii mari nu aduna in RAM mai mult de atat
@@ -361,16 +318,9 @@ bool AOFManager::flush() {
     retried_ = false;
     // fara fisier deschis, si un lot gol incearca deschiderea: writable() se bazeaza pe ea
     if (pending_.empty() && fd_ >= 0) return true;
-    const auto wait_t0 = std::chrono::steady_clock::now();
-    std::lock_guard lock(mutex_);
-    note_append_wait(wait_t0);
-
-    // thread-ul de sync doarme fara termen doar cat nu are nimic de sincronizat: numai
-    // atunci are nevoie de semnal (altfel fiecare flush l-ar trezi degeaba)
-    const bool sync_idle = fd_ < 0 || size_.load(std::memory_order_relaxed) <= synced_;
 
     if (fd_ < 0) {
-        if (!open_locked()) {
+        if (!open_segment()) {
             healthy_ = false;
             return false;
         }
@@ -382,7 +332,7 @@ bool AOFManager::flush() {
         // o scriere partiala (ENOSPC, EFBIG) lasa o inregistrare rupta dupa size_: redeschiderea
         // o taie inainte de orice scriere, iar la un crash recovery-ul o vede drept coada
         healthy_ = false;
-        report_locked("scriere esuata");
+        report("scriere esuata");
         // apelantul trimite raspunsurile oricum; sub `always` ele promit ca scrierea e pe disc
         if (sync_policy_ == SyncPolicy::Always) {
             fflush(stdout);
@@ -390,8 +340,8 @@ bool AOFManager::flush() {
         }
         ::close(fd_);
         fd_ = -1;
-        bump_generation_locked();
-        publish_sync_locked();
+        ++generation_;
+        publish_sync();
         return false;
     }
     failure_logged_ = false;
@@ -400,27 +350,15 @@ bool AOFManager::flush() {
     size_.fetch_add(bytes, std::memory_order_relaxed);
     since_checkpoint_ += bytes;
     publish_sizes();
-    publish_sync_locked();
+    publish_sync();
 
-    switch (sync_policy_) {
-        case SyncPolicy::Always:
-            // ack-urile asteapta fdatasync-ul; lock-ul ramane prins intentionat. Un fdatasync
-            // esuat nu se poate reincerca (Linux poate sa fi aruncat deja paginile murdare):
-            // ca Redis, iesim, iar la repornire replay-ul arata exact ce a ajuns pe disc (D1)
-            // (_exit nu goleste stdio: stdout redirectat intr-un fisier e bufferizat)
-            if (!sync_locked(fd_)) {
-                fflush(stdout);
-                _exit(1);
-            }
-            break;
-        case SyncPolicy::Everysec:
-            // thread-ul dedicat sincronizeaza in afara acestui lock. Un fdatasync
-            // lent nu are voie sa intarzie append-ul. Octetii scrisi dupa offsetul
-            // capturat raman pending pana la sincronizarea urmatoare.
-            if (sync_idle) sync_cv_.notify_one();
-            break;
-        default:
-            break;
+    // always: ack-urile asteapta fdatasync-ul. Unul esuat nu se poate reincerca (Linux poate
+    // sa fi aruncat deja paginile murdare): ca Redis, iesim, iar la repornire replay-ul arata
+    // exact ce a ajuns pe disc (D1)
+    // (_exit nu goleste stdio: stdout redirectat intr-un fisier e bufferizat)
+    if (sync_policy_ == SyncPolicy::Always && !sync_now()) {
+        fflush(stdout);
+        _exit(1);
     }
     return true;
 }
@@ -558,9 +496,8 @@ bool AOFManager::rotate(const uint64_t clock) {
     // un esec de dupa citirea asta poate fi al segmentului nou: cere inca un checkpoint
     rotated_failures_ = failed_syncs_;
     next_save_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    std::lock_guard lock(mutex_);
     since_checkpoint_ = 0;
-    return next_segment_locked(clock);
+    return next_segment(clock);
 }
 
 void AOFManager::checkpointed(const uint64_t bytes) {
@@ -627,7 +564,6 @@ void AOFManager::release_segments(const uint64_t uncovered) {
     corrupt_.clear();
     needs_checkpoint_ = false;
 
-    std::lock_guard lock(mutex_);
     closed_bytes_ = kept;
     for (const AofFile& f : live) closed_bytes_ += f.number >= end && f.number < segment_ ? size(f) : 0;
     publish_sizes();

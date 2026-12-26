@@ -421,11 +421,11 @@ public:
 
 ## Decisions
 
-D2 is decided (2026-12-25). The others are proposals, not confirmed yet.
+D2 (2026-12-25) and D1 (2026-12-26) are decided. The others are proposals, not confirmed yet.
 
 | # | Question | Proposal | Alternative | Needed by |
 | --- | --- | --- | --- | --- |
-| D1 | May the kernel use its own workers for our disk operations? | Yes. They run no code of ours, and touch only the file and the buffer handed to them (rule 3) | No: every `fdatasync` runs on the loop, and all clients wait for the disk once per second | SOLO-5 |
+| D1 | May the kernel use its own workers for our disk operations? | **Decided: yes.** They run no code of ours, and touch only the file and the buffer handed to them (rule 3) | No: every `fdatasync` runs on the loop, and all clients wait for the disk once per second | SOLO-5 |
 | D2 | Does replication move to the loop too, at the cost given in SOLO-10? | **Decided: yes**, because one thread is the goal. If the write rate of replicated nodes matters, the first item under Deferred is the way to win some of it back | Keep one I/O thread per peer. All later steps still work, but a mutex and a few atomics stay, and "one thread" holds only without peers | SOLO-10 |
 | D3 | How is a peer given by host name looked up? The lookup blocks | Only when there is no address yet or the last connection failed, limited to about 1 s. Numeric addresses never block | Accept only numeric addresses in `SOMNIUM_PEERS`, which breaks existing setups | SOLO-10 |
 | D4 | Does an explicit `ROOM.HIBERNATE` still block until the room is on disk? | Yes, as today: `+OK` means that it is saved | Pause only the client that asked. It needs commands that can wait, see Deferred | SOLO-7 |

@@ -30,8 +30,6 @@ struct DbMetrics {
     std::atomic<uint64_t> aof_last_sync_epoch_ms{0};
     std::atomic<uint64_t> aof_sync_duration_us{0}; // ultima incercare, inclusiv intarzierea de test
     std::atomic<uint64_t> aof_sync_overruns{0};    // incercari mai lungi decat intervalul tinta
-    std::atomic<uint64_t> aof_append_lock_wait_us{0};
-    std::atomic<uint64_t> aof_append_lock_waits_slow{0}; // asteptari >= 50ms la mutexul de append
 };
 
 extern DbMetrics global_metrics;

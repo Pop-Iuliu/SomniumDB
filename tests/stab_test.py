@@ -134,14 +134,37 @@ def sec_always_write_failure(check):
         srv.cleanup()
 
 
-# fdatasync da EIO cat exista fisierul sync_fails in directorul de date
+# cat exista fisierul sync_fails in directorul de date, fdatasync esueaza: cel apelat direct
+# si cel pus in ring (acolo descriptorul devine invalid chiar inainte de trimitere)
 FAILING_SYNC = b"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
+#include <liburing.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+static int fails(void) { return access("sync_fails", F_OK) == 0; }
 int fdatasync(int fd) {
-    if (access("sync_fails", F_OK) == 0) { errno = EIO; return -1; }
+    if (fails()) { errno = EIO; return -1; }
     return syscall(SYS_fdatasync, fd);
+}
+static void spoil(struct io_uring* ring) {
+    if (!fails()) return;
+    struct io_uring_sq* sq = &ring->sq;
+    for (unsigned i = sq->sqe_head; i != sq->sqe_tail; i++) {
+        struct io_uring_sqe* sqe = &sq->sqes[i & sq->ring_mask];
+        if (sqe->opcode == IORING_OP_FSYNC) sqe->fd = -1;
+    }
+}
+int io_uring_submit(struct io_uring* ring) {
+    spoil(ring);
+    return ((int (*)(struct io_uring*))dlsym(RTLD_NEXT, "io_uring_submit"))(ring);
+}
+int io_uring_submit_and_wait_timeout(struct io_uring* ring, struct io_uring_cqe** cqe, unsigned n,
+                                     struct __kernel_timespec* ts, sigset_t* mask) {
+    spoil(ring);
+    return ((int (*)(struct io_uring*, struct io_uring_cqe**, unsigned, struct __kernel_timespec*, sigset_t*))
+            dlsym(RTLD_NEXT, "io_uring_submit_and_wait_timeout"))(ring, cqe, n, ts, mask);
 }
 """
 
@@ -190,6 +213,27 @@ def sec_failed_sync(check):
         c = Client(srv)
         check("disc revenit, SIGKILL: scrierile confirmate exista",
               c.cmd("MGET", "lost", "after") == ("array", [("bulk", b"1")] * 2))
+        c.close()
+    finally:
+        srv.cleanup()
+
+
+def sec_sync_while_rotating(check):
+    # segmentul se schimba cat fdatasync-ul lui e in ring: un descriptor inchis prea devreme ar
+    # da EBADF, deci -MISCONF la scrierile urmatoare
+    srv = Server(env_extra={**ENV, "SOMNIUM_AOF_SYNC": "everysec", "SOMNIUM_AOF_SYNC_INTERVAL_MS": "1"})
+    try:
+        srv.start()
+        c = Client(srv)
+        refused, n = [], 0
+        deadline = time.time() + 3
+        while time.time() < deadline and not refused:
+            replies = [c.cmd("SET", f"k{n % 100}", b"x" * 20000), c.cmd("REWRITEAOF")]
+            refused = [r for r in replies if r[0] == "err" and "MISCONF" in r[1]]
+            n += 1
+        check("REWRITEAOF in timpul fdatasync-ului: nicio scriere refuzata", not refused and n > 20, (n, refused))
+        with open(srv._log.name, "rb") as log:  # un esec poate fi acoperit de checkpoint-ul urmator
+            check("REWRITEAOF in timpul fdatasync-ului: niciun fdatasync esuat", b"fdatasync a esuat" not in log.read())
         c.close()
     finally:
         srv.cleanup()
@@ -547,7 +591,7 @@ def sec_accept_backoff(check):
 
 def main():
     fails = []
-    for sec in (sec_torn_aof, sec_refused_writes, sec_always_write_failure, sec_failed_sync,
+    for sec in (sec_torn_aof, sec_refused_writes, sec_always_write_failure, sec_failed_sync, sec_sync_while_rotating,
                 sec_aof_open_failure, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
                 sec_cold_autocompact_failure, sec_incremental_expiry, sec_replication_misaligned_offset,
                 sec_fd_limit, sec_accept_backoff):
