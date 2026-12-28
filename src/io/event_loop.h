@@ -7,7 +7,6 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
-#include <functional>
 #include <liburing.h>
 #include <string_view>
 #include <vector>
@@ -109,9 +108,8 @@ public:
 
     // Trimite ce e in coada, asteapta cel mult o secunda (deloc cu block = false sau cat o
     // corutina a cedat) si cheama ce s-a terminat.
-    // `rearm` reia operatiile de la pornire daca prima asteptare nu primeste nimic.
     // false = asteptarea a esuat (deja logat)
-    bool wait(const std::function<void()>& rearm, bool block);
+    bool wait(bool block);
 
 private:
     static void must(bool queued);
@@ -122,7 +120,6 @@ private:
     io_uring ring_{};
     std::vector<std::coroutine_handle<>> yielded_;
     bool trace_ = false;
-    bool first_wait_ = true; // doar prima asteptare e sensibila la CQE-uri pierdute
 };
 
 } // namespace io

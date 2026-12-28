@@ -50,7 +50,7 @@ Database::Database(const Config& cfg, io::EventLoop& loop)
     if (aof.needs_checkpoint()) {
         if (opened) checkpoint();
         while (checkpoint_) { // serverul nu asculta inca, deci bucla nu are clienti
-            loop_.wait([] {}, true);
+            loop_.wait(true);
             loop_.slices();
         }
         if (aof.needs_checkpoint()) {

@@ -70,25 +70,11 @@ void EventLoop::slices() {
     for (const auto waiter : std::exchange(yielded_, {})) waiter.resume();
 }
 
-bool EventLoop::wait(const std::function<void()>& rearm, bool block) {
-    block = block && yielded_.empty();
+bool EventLoop::wait(const bool block) {
     io_uring_cqe* cqe = nullptr;
-    int ret;
-    if (first_wait_ && block) {
-        // prima asteptare: cu timeout - pe acest kernel am vazut CQE-ul
-        // de listener pierdut la pornire (poll/accept armat corect,
-        // conexiune in coada, si totusi nimic). La timeout re-submittm.
-        __kernel_timespec first{3, 0};
-        while (io_uring_submit(&ring_), (ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &first)) == -ETIME) {
-            if (trace_) printf("[TRACE] prima asteptare timeout - resubmit armarilor\n");
-            rearm();
-        }
-        first_wait_ = false;
-    } else {
-        // cel mult o secunda de asteptare: bucla trebuie sa ajunga la sweep-ul ei
-        __kernel_timespec tick{block ? 1 : 0, 0};
-        ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, &tick, nullptr);
-    }
+    // cel mult o secunda de asteptare: bucla trebuie sa ajunga la sweep-ul ei
+    __kernel_timespec tick{block && yielded_.empty() ? 1 : 0, 0};
+    const int ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, &tick, nullptr);
     if (ret < 0 && ret != -EINTR && ret != -ETIME) {
         std::cerr << "io_uring_submit_and_wait esuat: " << strerror(-ret) << "\n";
         return false;
