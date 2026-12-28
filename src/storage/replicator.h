@@ -14,7 +14,7 @@
 #include "aof_files.h"
 
 // S10 "koreish": replicare CRDT in caravane. Thread-uri proprii (I/O-ul de retea
-// nu are voie sa intarzie fsync-ul AOF din watchdog) citeste AOF-ul local de la
+// nu are voie sa intarzie fsync-ul AOF) citeste AOF-ul local de la
 // un offset salvat per peer si trimite inregistrarile scrise pe acest nod ca un
 // singur batch pipeline de CRDTMERGE, cu ROOM unde camera se schimba.
 //

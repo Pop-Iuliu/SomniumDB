@@ -20,7 +20,6 @@
 #include "src/net/connection.h"
 #include "src/server/exporter.h"
 #include "src/server/server.h"
-#include "src/server/watchdog.h"
 #include "src/storage/replicator.h"
 
 using namespace std;
@@ -124,8 +123,7 @@ int main() {
     if (metrics_fd >= 0) serve_metrics(loop, metrics_fd);
 
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
-    static Watchdog watchdog(db);
-    watchdog.start();
+    db.expire_keys();
     db.hibernate_idle_rooms();
 
     // replicare CRDT catre SOMNIUM_PEERS (nimic fara peers)

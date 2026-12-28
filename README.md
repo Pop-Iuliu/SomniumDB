@@ -31,7 +31,7 @@ Keys live in rooms (partitions). At most 3 rooms are active in RAM at once; idle
 
 * **Explicit lifecycle:** `sleeping -> loading -> active -> hibernating -> sleeping`. The budget is enforced on both creation and wake; a full budget returns a clear `-ERR ROOMS FULL` instead of silently exceeding it. The `default` room is pinned.
 * **Checkpoints:** a snapshot stores the position in the AOF it covers, the room's cold index and its delete markers, under a checksum. A restart leaves hibernated rooms asleep and replays only the records their snapshots do not cover. If a snapshot is damaged or missing, only that room is refused (`-ERR room snapshot unreadable`), and the file and the AOF are kept. While the server knows of such a room, it deletes no AOF segment. If no checkpoint has deleted segments yet, the room can be rebuilt from the AOF: stop the server, move `room_<name>.bin` away and start it again. Otherwise restore the snapshot from a backup.
-* **Locking contract:** the registry `std::shared_mutex` is always taken before a room's `std::mutex`, never the reverse. Room state and last access are atomics, so the maintenance thread and `ROOM.INFO` never wait behind snapshot I/O.
+* **Locking contract:** the registry `std::shared_mutex` is always taken before a room's `std::mutex`, never the reverse. Room state and last access are atomics, so `ROOM.INFO` never waits behind snapshot I/O.
 
 ### Intelligent Cold Storage & Tiering
 
@@ -93,7 +93,7 @@ SomniumDB/
 │   │                   # RESP parser, Pub/Sub, pool allocator, records
 │   ├── io/             # The io_uring event loop
 │   ├── net/            # Client connections: buffers and limits, TLS, AUTH and HELLO
-│   ├── server/         # Client registry, Prometheus exporter and the maintenance watchdog
+│   ├── server/         # Client registry and Prometheus exporter
 │   ├── storage/        # AOF, room snapshots, cold storage, replication
 │   └── utils/          # Count-min sketch for LFU eviction
 ├── tests/              # Python suites (run_all.sh), C++ unit tests and fuzzers

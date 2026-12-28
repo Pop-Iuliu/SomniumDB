@@ -122,6 +122,7 @@ private:
     io::Task<std::optional<size_t>> save_room(Room& room);
     bool saving_ = false;
     bool idle(const Room& room) const;
+    bool expire_some(Room& room, size_t& bucket); // 1024 de bucket-uri; true = camera e gata
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.
@@ -207,6 +208,7 @@ public:
 
     // SOLO-7: la fiecare 5 s adoarme camerele nefolosite de ROOM_IDLE_MS. main() o porneste o data
     io::Job hibernate_idle_rooms();
-    void clean_expired_keys();
+    // la fiecare 5 s scoate din RAM cheile expirate pe care nu le citeste nimeni; la fel, din main()
+    io::Job expire_keys();
     void cleanup_client(int client_fd);
 };

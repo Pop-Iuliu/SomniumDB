@@ -14,8 +14,8 @@
 //   - `keys`, `cold`, `tombstones` si orice tranzitie de stare se ating doar sub room_mutex; sub
 //     lock starea nu e niciodata Loading. Hibernating: o camera nefolosita se
 //     salveaza; prima comanda pentru ea o face la loc Active si nu asteapta
-//   - `state` si `last_access_time` sunt atomice: watchdog-ul si inspectia
-//     le citesc fara sa astepte dupa I/O-ul de snapshot al camerei
+//   - `state` si `last_access_time` sunt atomice: inspectia
+//     le citeste fara sa astepte dupa I/O-ul de snapshot al camerei
 //   - ordinea: rooms_mutex inaintea room_mutex, niciodata invers
 //   - orice stare in afara de Sleeping ocupa un loc din bugetul de camere active
 //   - camerele nu se sterg din registru: un shared_ptr obtinut inainte de
