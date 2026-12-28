@@ -10,6 +10,7 @@
 #include <liburing.h>
 #include <string_view>
 #include <vector>
+#include "task.h"
 
 namespace io {
 
@@ -85,21 +86,25 @@ public:
             io_uring_sqe_set_data(s, &done);
         });
     }
+    // octetii cititi, poate mai putini; 0 = capatul fisierului
+    auto read(const int fd, char* data, const size_t len, const uint64_t offset) {
+        return Awaiter([this, fd, data, len, offset](Completion& done) {
+            io_uring_sqe* s = sqe();
+            io_uring_prep_read(s, fd, data, static_cast<unsigned>(std::min<size_t>(len, 1u << 30)), offset);
+            io_uring_sqe_set_data(s, &done);
+        });
+    }
 
     // O munca lunga lasa comenzile sa treaca: continua la urmatorul slices() si afla cat are voie
     // sa tina felia ei (cel putin un pas). Dupa o iteratie cu multe comenzi (pana la 8192 de
     // client), cat au durat ele, pana la 5 ms, sau un sfert daca au durat mult: altfel jurnalul ar
-    // creste mai repede decat avanseaza munca
+    // creste mai repede decat avanseaza munca. Corutinele care au cedat impart timpul acesta
     auto yield() {
         struct Yield {
             EventLoop& loop;
-            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
             bool await_ready() const noexcept { return false; }
             void await_suspend(const std::coroutine_handle<> waiter) { loop.yielded_.push_back(waiter); }
-            std::chrono::nanoseconds await_resume() const {
-                const std::chrono::nanoseconds busy = std::chrono::steady_clock::now() - start;
-                return std::max(std::min<std::chrono::nanoseconds>(busy, std::chrono::milliseconds(5)), busy / 4);
-            }
+            std::chrono::nanoseconds await_resume() const noexcept { return loop.slice_; }
         };
         return Yield{*this};
     }
@@ -119,7 +124,36 @@ private:
 
     io_uring ring_{};
     std::vector<std::coroutine_handle<>> yielded_;
+    std::chrono::steady_clock::time_point woke_{}; // sfarsitul ultimei asteptari: de aici ruleaza comenzile
+    std::chrono::nanoseconds slice_{0};
     bool trace_ = false;
 };
+
+// Felia unei munci care inainteaza in pasi de ~256 KB:
+//   if (pace.due(octeti)) pace.begin(co_await loop.yield());
+class Pace {
+public:
+    static constexpr size_t kStep = 256 << 10;
+
+    bool due(const size_t bytes) { // true = felia s-a terminat
+        done_ += bytes;
+        if (done_ < kStep) return false;
+        done_ = 0;
+        return std::chrono::steady_clock::now() - start_ >= slice_;
+    }
+    void begin(const std::chrono::nanoseconds slice) {
+        slice_ = slice;
+        start_ = std::chrono::steady_clock::now();
+    }
+
+private:
+    size_t done_ = 0;
+    std::chrono::nanoseconds slice_{0};
+    std::chrono::steady_clock::time_point start_{};
+};
+
+// Citire completa: ce e in page cache, pe loc, restul prin ring. Poate sa nu cedeze deloc, deci
+// o munca lunga isi numara octetii (Pace). false = eroare sau fisier prea scurt
+Task<bool> read_all(EventLoop& loop, int fd, char* data, size_t len, uint64_t offset);
 
 } // namespace io

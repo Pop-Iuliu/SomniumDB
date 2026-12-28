@@ -7,7 +7,7 @@ import urllib.request
 
 from common import Server, Client, report, resp_cmd, run_with_retry, wait_until
 
-THREADS = 3  # scade cu fiecare pas din singlethreadprogress.md, pana la 1
+THREADS = 1
 
 
 def threads(pid):
@@ -34,10 +34,38 @@ def sec_threads(check):
         while time.time() < deadline:
             most = max(most, threads(srv.proc.pid), key=len)
             time.sleep(0.02)
-        check(f"{THREADS} thread-uri cu /metrics, everysec, doi peers si un checkpoint", len(most) == THREADS, most)
+        check(f"{THREADS} thread cu /metrics, everysec, doi peers si un checkpoint", len(most) == THREADS, most)
         c.close()
     finally:
         srv.cleanup()
+
+
+def sec_silent_peer(check):
+    # un peer care accepta conexiunea si nu raspunde niciodata nu intarzie comenzile sau celalalt peer
+    silent = socket.create_server(("127.0.0.1", 0))
+    b = Server(port=6392, env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": "2"})
+    a = Server(port=6391, env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_NODE_ID": "1",
+                                     "SOMNIUM_PEERS": f"127.0.0.1:{silent.getsockname()[1]},127.0.0.1:6392"})
+    try:
+        b.start()
+        a.start()
+        ca, cb = Client(a), Client(b)
+        worst = slowest = 0
+        for i in range(8):  # ~4 s: silent trece prin timpul lui de asteptare (2 s)
+            ca.cmd("SET", f"k{i}", "x" * 1000)
+            t0 = time.time()
+            while cb.cmd("GET", f"k{i}")[0] != "bulk" and time.time() - t0 < 10:
+                t1 = time.time()
+                ca.cmd("PING")
+                worst = max(worst, time.time() - t1)
+                time.sleep(0.002)
+            slowest = max(slowest, time.time() - t0)
+        check("peer mut: celalalt primeste scrierile la timp", slowest < 1.5, f"{slowest:.2f}s")
+        check("peer mut: PING nu asteapta", worst < 0.2, f"{worst * 1000:.0f}ms")
+    finally:
+        a.cleanup()
+        b.cleanup()
+        silent.close()
 
 
 def sec_metrics_on_loop(check):
@@ -128,6 +156,7 @@ def sec_idle_room(check):
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_threads, fails)
+    run_with_retry(sec_silent_peer, fails)
     run_with_retry(sec_metrics_on_loop, fails)
     run_with_retry(sec_idle_room, fails)
     report(fails, "solo")

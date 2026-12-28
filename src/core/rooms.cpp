@@ -214,6 +214,13 @@ std::string Database::handle_compact() {
     return ok ? ":" + std::to_string(total) + "\r\n" : "-ERR compaction failed, previous cold file kept\r\n";
 }
 
+std::vector<std::string> Database::room_names() {
+    std::shared_lock rooms_lock(rooms_mutex);
+    std::vector<std::string> names;
+    for (const auto& [name, room] : rooms) names.push_back(name);
+    return names;
+}
+
 bool Database::idle(const Room& room) const {
     return room.state == RoomState::Active && room.name != "default" &&
            get_current_time_ms() - room.last_access_time > ROOM_IDLE_MS;

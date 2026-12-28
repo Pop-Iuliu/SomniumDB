@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <utility>
 
 namespace io {
@@ -66,6 +67,9 @@ void EventLoop::timer(__kernel_timespec& time, Completion& done) {
 }
 
 void EventLoop::slices() {
+    if (yielded_.empty()) return;
+    const std::chrono::nanoseconds busy = std::chrono::steady_clock::now() - woke_;
+    slice_ = std::max(std::min<std::chrono::nanoseconds>(busy, std::chrono::milliseconds(5)), busy / 4) / yielded_.size();
     // una care cedeaza din nou asteapta iteratia urmatoare
     for (const auto waiter : std::exchange(yielded_, {})) waiter.resume();
 }
@@ -75,6 +79,7 @@ bool EventLoop::wait(const bool block) {
     // cel mult o secunda de asteptare: bucla trebuie sa ajunga la sweep-ul ei
     __kernel_timespec tick{block && yielded_.empty() ? 1 : 0, 0};
     const int ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, &tick, nullptr);
+    woke_ = std::chrono::steady_clock::now();
     if (ret < 0 && ret != -EINTR && ret != -ETIME) {
         std::cerr << "io_uring_submit_and_wait esuat: " << strerror(-ret) << "\n";
         return false;
@@ -91,6 +96,21 @@ bool EventLoop::wait(const bool block) {
     }
     io_uring_cq_advance(&ring_, count);
     return true;
+}
+
+Task<bool> read_all(EventLoop& loop, const int fd, char* data, size_t len, uint64_t offset) {
+    while (len > 0) {
+        const iovec part{data, len};
+        ssize_t n = ::preadv2(fd, &part, 1, static_cast<off_t>(offset), RWF_NOWAIT);
+        // nu e tot in cache, sau 0 fara sa fie capatul (un bug din Linux 5.9 si 5.10)
+        if (n <= 0) n = co_await loop.read(fd, data, len, offset);
+        if (n == -EINTR || n == -EAGAIN) continue;
+        if (n <= 0) co_return false;
+        data += n;
+        len -= static_cast<size_t>(n);
+        offset += static_cast<uint64_t>(n);
+    }
+    co_return true;
 }
 
 } // namespace io

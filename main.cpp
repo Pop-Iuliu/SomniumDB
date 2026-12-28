@@ -47,7 +47,7 @@ static bool load_tls(const Config& cfg, SSL_CTX*& tls) {
 // iar daca tot nu ajunge, micsoram SOMNIUM_MAXCLIENTS. Altfel accept() da EMFILE inainte
 // de cap, iar clientul in plus nu mai primeste "max number of clients reached".
 static bool fit_fd_limit(Config& cfg) {
-    const rlim_t reserved = 32 + 2 * static_cast<rlim_t>(cfg.peers.size());
+    const rlim_t reserved = 32 + 3 * static_cast<rlim_t>(cfg.peers.size());
     const rlim_t want = std::min<uint64_t>(cfg.maxclients, 1u << 30) + reserved;
     rlimit lim{};
     if (getrlimit(RLIMIT_NOFILE, &lim) != 0) return true;
@@ -127,7 +127,7 @@ int main() {
     db.hibernate_idle_rooms();
 
     // replicare CRDT catre SOMNIUM_PEERS (nimic fara peers)
-    static Replicator replicator(db.replication_frontier(), db.replication_needed(), cfg, tls);
+    static Replicator replicator(loop, db, cfg, tls);
     replicator.start();
 
     bool busy = false; // a ramas de lucru: nu asteptam un eveniment

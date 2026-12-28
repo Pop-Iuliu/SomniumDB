@@ -1,6 +1,7 @@
 #include "eviction_manager.h"
 #include "fs_util.h"
 #include "snapshot_manager.h"
+#include "../io/event_loop.h"
 #include "../server/metrics.h"
 #include <cstdio>
 #include <cstdlib>
@@ -176,10 +177,13 @@ int EvictionManager::open_file(const std::string& room_name, const uint64_t gene
     return ::open(cold_path(room_name, generation).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-std::optional<Record> EvictionManager::read(const int fd, const ColdFile::Ref& ref) {
+// ponytail: ce nu e in page cache vine cate o inregistrare pe iteratie; mai multe citiri deodata
+// daca trimiterea unei camere cold de pe un disc lent conteaza
+io::Task<std::optional<Record>> EvictionManager::read(io::EventLoop& loop, const int fd, const ColdFile::Ref ref) {
     std::string raw(ref.len, '\0');
-    if (!fsutil::pread_all(fd, raw.data(), raw.size(), static_cast<off_t>(ref.off))) return std::nullopt;
-    return decode(raw);
+    const bool ok = co_await io::read_all(loop, fd, raw.data(), raw.size(), ref.off);
+    if (!ok) co_return std::nullopt;
+    co_return decode(raw);
 }
 
 long long EvictionManager::compact(Room& room, const long long now_ms) {
