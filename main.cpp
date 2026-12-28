@@ -134,7 +134,7 @@ int main() {
     bool busy = false; // a ramas de lucru: nu asteptam un eveniment
     while (true) {
         server.submit_backlog();
-        if (!loop.wait([&server] { server.arm_listener(); }, !busy)) continue;
+        if (!loop.wait(!busy)) continue;
         server.resume();
         server.reply();
         db.checkpoint_if_due(); // dupa raspunsuri

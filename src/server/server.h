@@ -23,7 +23,7 @@ public:
     // listen_fd e deja deschis; net::init() a fost chemat
     Server(const Config& cfg, Database& db, io::EventLoop& loop, int listen_fd);
 
-    void arm_listener();   // la pornire si daca prima asteptare nu primeste nimic
+    void arm_listener();   // la pornire
     void submit_backlog(); // inainte de asteptare
     void resume();         // dupa asteptare: inca un buget pentru clientii care l-au depasit
     bool has_work() const { return !to_resume_.empty(); }
@@ -52,6 +52,7 @@ private:
 
     void arm_client(const ClientPtr& c, bool for_write);
     void accepted(int res);
+    bool accept_lost() const;
     void ready(const ClientPtr& c, bool for_write);
     void serve(const ClientPtr& c);
     void queue_flush(const ClientPtr& c);
@@ -69,6 +70,7 @@ private:
     std::vector<PollTicket*> arm_backlog_;
     std::vector<ClientPtr> to_resume_; // au comenzi intregi ramase in in_buf
     std::vector<ClientPtr> to_flush_;  // raspunsuri de trimis la capatul iteratiei
+    bool accept_seen_ = false;         // a venit macar un rezultat de accept
     bool accept_paused_ = false;       // acceptul se re-armeaza la urmatorul sweep, nu pe loc
     unsigned accept_failures_ = 0;     // logate agregat de sweep, cel mult o linie pe secunda
     int last_accept_error_ = 0;

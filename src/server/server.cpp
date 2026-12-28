@@ -138,7 +138,15 @@ void Server::resume() {
     }
 }
 
+// Pe kernel 6.8 am vazut CQE-ul primului accept pierdut la pornire: armat corect, conexiunea
+// in coada, si totusi nimic. Dupa primul rezultat, o conexiune in coada e ceva obisnuit.
+bool Server::accept_lost() const {
+    pollfd p{listen_fd_, POLLIN, 0};
+    return !accept_seen_ && ::poll(&p, 1, 0) > 0;
+}
+
 void Server::accepted(const int res) {
+    accept_seen_ = true;
     if (res >= 0 && clients_.size() >= cfg_.maxclients) {
         // SEC-6: fara Client, deci fara buffere; doar eroarea si inchiderea
         static constexpr char kFull[] = "-ERR max number of clients reached\r\n";
@@ -211,7 +219,7 @@ void Server::sweep() {
         printf("[ACCEPT] esecuri: %u (ultima: %s)\n", accept_failures_, strerror(last_accept_error_));
         accept_failures_ = 0;
     }
-    if (accept_paused_) {
+    if (accept_paused_ || accept_lost()) {
         accept_paused_ = false;
         arm_listener();
     }

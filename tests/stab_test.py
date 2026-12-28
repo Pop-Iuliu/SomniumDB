@@ -589,12 +589,50 @@ def sec_accept_backoff(check):
         srv.cleanup()
 
 
+# primul accept pus in ring dispare fara urma
+LOST_ACCEPT = b"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <liburing.h>
+int io_uring_submit(struct io_uring* ring) {
+    static int lost;
+    struct io_uring_sq* sq = &ring->sq;
+    for (unsigned i = sq->sqe_head; !lost && i != sq->sqe_tail; i++) {
+        struct io_uring_sqe* sqe = &sq->sqes[i & sq->ring_mask];
+        if (sqe->opcode != IORING_OP_ACCEPT) continue;
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, 0);
+        lost = 1;
+    }
+    return ((int (*)(struct io_uring*))dlsym(RTLD_NEXT, "io_uring_submit"))(ring);
+}
+"""
+
+
+def sec_lost_accept(check):
+    srv = Server()
+    lib = os.path.join(srv.workdir, "accept.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-", "-o", lib], input=LOST_ACCEPT, check=True)
+    srv.env_extra = {**ENV, "SOMNIUM_AOF_SYNC": "everysec", "SOMNIUM_AOF_SYNC_INTERVAL_MS": "50", "LD_PRELOAD": lib,
+                     "ASAN_OPTIONS": os.environ.get("ASAN_OPTIONS", "") + ":verify_asan_link_order=0"}
+    try:
+        try:
+            srv.start()  # asteapta un PONG
+            ok = Client(srv).cmd("PING") == ("ok", "PONG")
+        except Exception as e:
+            ok = False
+            print(" ", repr(e))
+        check("primul accept pierdut: serverul accepta totusi conexiuni", ok)
+    finally:
+        srv.cleanup()
+
+
 def main():
     fails = []
     for sec in (sec_torn_aof, sec_refused_writes, sec_always_write_failure, sec_failed_sync, sec_sync_while_rotating,
                 sec_aof_open_failure, sec_torn_cold, sec_saturated_eviction, sec_replay_budget, sec_cold_autocompact,
                 sec_cold_autocompact_failure, sec_incremental_expiry, sec_replication_misaligned_offset,
-                sec_fd_limit, sec_accept_backoff):
+                sec_fd_limit, sec_accept_backoff, sec_lost_accept):
         run_with_retry(sec, fails)
     report(fails, "stab")
 
