@@ -89,6 +89,7 @@ private:
     void publish(const Peer& peer);
     // ROOM, apoi comenzile, doar daca e acceptat; false = conexiune pierduta
     bool deliver_to(Peer& peer, const std::string& room, const std::string& out, size_t expected, size_t* acked);
+    bool select_room(Peer& peer, const std::string& room); // peer.room == room daca e acceptat
     bool deliver(Peer& peer, const std::string& out, size_t expected, size_t* acked);
     static void save(const Peer& peer);
 };

@@ -55,6 +55,122 @@ namespace {
     };
 } // namespace
 
+SnapshotReader::Status SnapshotReader::header(std::string_view& data) {
+    Reader in{data};
+    if (data.size() < SNAPSHOT_MAGIC.size()) return Status::NeedMore;
+    if (data.starts_with(SNAPSHOT_MAGIC)) { // altfel v1: primii 8 octeti sunt numarul de inregistrari
+        in.bytes(SNAPSHOT_MAGIC.size());
+        version = in.number<uint32_t>();
+        if (!in.ok) return Status::NeedMore;
+        if (version != 2 && version != SNAPSHOT_VERSION) return Status::Malformed;
+    }
+    if (version == SNAPSHOT_VERSION) {
+        covered = in.position();
+        watermark = in.number<uint64_t>();
+        generation = in.number<uint64_t>();
+    }
+    keys = in.number<uint64_t>();
+    if (version == SNAPSHOT_VERSION) {
+        cold = in.number<uint64_t>();
+        tombstones = in.number<uint64_t>();
+        in.number<uint64_t>(); // suma headerului, inclusa in cea a fisierului
+    }
+    if (!in.ok) return Status::NeedMore;
+    data = in.data;
+    return Status::Complete;
+}
+
+SnapshotReader::Status SnapshotReader::next(std::string_view& data, Entry* out) {
+    uint64_t& left = keys ? keys : cold ? cold : tombstones;
+    if (left == 0) return Status::End;
+    out->kind = keys ? Entry::Kind::Key : cold ? Entry::Kind::Cold : Entry::Kind::Tombstone;
+
+    Reader in{data};
+    out->key = in.text();
+    if (out->kind == Entry::Kind::Cold) {
+        out->ref.off = in.number<uint64_t>();
+        out->ref.len = in.number<uint64_t>();
+    } else {
+        if (out->kind == Entry::Kind::Key) {
+            out->record.value = in.text();
+            out->record.expire_at = in.number<long long>();
+        }
+        out->record.timestamp_ms = version == 1 ? 0 : in.number<uint64_t>();
+        out->record.node_id = version == 1 ? 1 : in.number<uint32_t>();
+    }
+    if (!in.ok) return Status::NeedMore;
+    if (out->kind == Entry::Kind::Key) {
+        out->record.timestamp_ms = hlc::normalize(out->record.timestamp_ms); // snapshot-urile vechi tin ms
+    } else if (out->kind == Entry::Kind::Cold) {
+        // o inregistrare are cel putin headerul ei
+        const auto [off, len] = out->ref;
+        if (len < ColdFile::kHeader || off > INT64_MAX || len > INT64_MAX - off) return Status::Malformed;
+    }
+    data = in.data;
+    --left;
+    return Status::Complete;
+}
+
+SnapshotStream::SnapshotStream(const std::string& room_name)
+    : fd_(::open(snapshot_path(room_name).c_str(), O_RDONLY | O_CLOEXEC)) {
+    struct stat sb{};
+    if (fd_ < 0 || ::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode)) return;
+    size_ = static_cast<uint64_t>(sb.st_size);
+    valid_ = rewind() && verify() && rewind();
+}
+
+SnapshotStream::~SnapshotStream() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+bool SnapshotStream::rewind() {
+    offset_ = 0;
+    window_ = {};
+    reader_ = {};
+    return fill() && reader_.header(window_) == SnapshotReader::Status::Complete;
+}
+
+bool SnapshotStream::fill() {
+    buf_.erase(0, buf_.size() - window_.size());
+    const size_t kept = buf_.size();
+    // o intrare mai mare decat fereastra: se dubleaza pana incape
+    const size_t more = std::min<uint64_t>(std::max<size_t>(1 << 20, kept), size_ - offset_);
+    buf_.resize(kept + more);
+    const bool ok = more > 0 && fsutil::pread_all(fd_, buf_.data() + kept, more, static_cast<off_t>(offset_));
+    offset_ += more;
+    window_ = buf_;
+    return ok;
+}
+
+SnapshotReader::Status SnapshotStream::next(SnapshotReader::Entry* out) {
+    SnapshotReader::Status st;
+    while ((st = reader_.next(window_, out)) == SnapshotReader::Status::NeedMore) {
+        if (!fill()) return SnapshotReader::Status::Malformed;
+    }
+    return st;
+}
+
+bool SnapshotStream::verify() {
+    if (reader_.version != SNAPSHOT_VERSION) { // fara suma: macar se citeste pana la capat
+        SnapshotReader::Entry e;
+        SnapshotReader::Status st;
+        while ((st = next(&e)) == SnapshotReader::Status::Complete) {}
+        return st == SnapshotReader::Status::End;
+    }
+    uint64_t expected = 0;
+    if (size_ < sizeof(expected)) return false;
+    size_ -= sizeof(expected); // de aici, doar intrarile
+    if (!fsutil::pread_all(fd_, reinterpret_cast<char*>(&expected), sizeof(expected), static_cast<off_t>(size_))) return false;
+    uint64_t sum = SnapshotManager::checksum({});
+    offset_ = 0;
+    do {
+        window_ = {};
+        if (!fill()) return false;
+        sum = SnapshotManager::checksum(window_, sum);
+    } while (offset_ < size_);
+    return sum == expected;
+}
+
 uint64_t SnapshotManager::checksum(const std::string_view data, uint64_t h) {
     for (const unsigned char c : data) h = (h ^ c) * 0x100000001b3ull;
     return h;
@@ -113,84 +229,53 @@ SnapshotManager::Wake SnapshotManager::wakeup_room(Room& room, PoolAllocator<Rec
 
 bool SnapshotManager::parse(const std::string_view data, Room& room, PoolAllocator<Record, 1024>& pool,
                             uint64_t* watermark) {
-    Reader in{data};
-    uint32_t version = 1; // fara magic: primii 8 octeti sunt numarul de inregistrari
-    if (data.starts_with(SNAPSHOT_MAGIC)) {
-        in.bytes(SNAPSHOT_MAGIC.size());
-        version = in.number<uint32_t>();
-        if (!in.ok || (version != 2 && version != SNAPSHOT_VERSION)) return false;
-    }
-
-    LogPosition covered;
-    ColdFile cold;
-    uint64_t saved_watermark = 0, num_cold = 0, num_tombs = 0;
-    if (version == SNAPSHOT_VERSION) {
-        if (in.data.size() < sizeof(uint64_t)) return false;
+    std::string_view rest = data;
+    SnapshotReader in;
+    if (in.header(rest) != SnapshotReader::Status::Complete) return false;
+    if (in.version == SNAPSHOT_VERSION) {
         uint64_t sum = 0;
+        if (rest.size() < sizeof(sum)) return false;
+        rest.remove_suffix(sizeof(sum));
         std::memcpy(&sum, data.data() + data.size() - sizeof(sum), sizeof(sum));
         if (sum != checksum(data.substr(0, data.size() - sizeof(sum)))) return false;
-        in.data.remove_suffix(sizeof(sum));
-        covered = in.position();
-        saved_watermark = in.number<uint64_t>();
-        cold.generation = cold.saved_generation = in.number<uint64_t>();
-    }
-    const auto num_records = in.number<uint64_t>();
-    if (version == SNAPSHOT_VERSION) {
-        num_cold = in.number<uint64_t>();
-        num_tombs = in.number<uint64_t>();
-        in.number<uint64_t>(); // suma headerului, inclusa in cea verificata mai sus
     }
 
     // stare temporara: camera e atinsa doar dupa o incarcare completa. Un contor absurd se
     // opreste la capatul datelor
+    ColdFile cold;
+    cold.generation = in.version == SNAPSHOT_VERSION ? in.generation : cold.generation;
+    cold.saved_generation = in.generation;
     std::unordered_map<std::string, Record*> loaded;
-    for (uint64_t i = 0; in.ok && i < num_records; ++i) {
-        std::string key = in.text();
-        std::string value = in.text();
-        const auto expire_at = in.number<long long>();
-        const auto ts = version == 1 ? 0 : in.number<uint64_t>();
-        const auto node = version == 1 ? 1 : in.number<uint32_t>();
-        if (!in.ok) break;
-        const auto [it, inserted] = loaded.try_emplace(std::move(key), nullptr);
-        if (!inserted) pool.destroy(it->second); // ultima aparitie a cheii castiga
-        it->second = pool.construct(std::move(value), expire_at);
-        it->second->timestamp_ms = hlc::normalize(ts); // snapshot-urile vechi tin ms
-        it->second->node_id = node;
-    }
-    uint64_t live = 0;
-    for (uint64_t i = 0; in.ok && i < num_cold; ++i) {
-        std::string key = in.text();
-        const auto off = in.number<uint64_t>();
-        const auto len = in.number<uint64_t>();
-        // o inregistrare are cel putin headerul ei
-        if (!in.ok || len < ColdFile::kHeader || off > INT64_MAX || len > INT64_MAX - off) {
-            in.ok = false;
-            break;
-        }
-        // o cheie e fie in RAM, fie in index
-        if (const auto it = loaded.find(key); it != loaded.end()) {
-            pool.destroy(it->second);
-            loaded.erase(it);
-        }
-        const auto [it, inserted] = cold.index.try_emplace(std::move(key));
-        if (!inserted) live -= it->second.len;
-        it->second = {off, len};
-        live += len;
-        // capatul fisierului logic: ce a fost scris dupa snapshot se suprascrie
-        cold.file_bytes = std::max(cold.file_bytes, off + len);
-    }
-    if (live > cold.file_bytes) in.ok = false; // inregistrari suprapuse
-    cold.obsolete_bytes = cold.file_bytes - live;
     std::unordered_map<std::string, Version> tombstones;
-    for (uint64_t i = 0; in.ok && i < num_tombs; ++i) {
-        std::string key = in.text();
-        const auto ts = in.number<uint64_t>();
-        const auto node = in.number<uint32_t>();
-        if (in.ok) tombstones.insert_or_assign(std::move(key), Version{ts, node});
+    uint64_t live = 0;
+    SnapshotReader::Entry e;
+    SnapshotReader::Status st;
+    while ((st = in.next(rest, &e)) == SnapshotReader::Status::Complete) {
+        if (e.kind == SnapshotReader::Entry::Kind::Key) {
+            const auto [it, inserted] = loaded.try_emplace(std::move(e.key), nullptr);
+            if (!inserted) pool.destroy(it->second); // ultima aparitie a cheii castiga
+            it->second = pool.construct(std::move(e.record));
+        } else if (e.kind == SnapshotReader::Entry::Kind::Cold) {
+            // o cheie e fie in RAM, fie in index
+            if (const auto it = loaded.find(e.key); it != loaded.end()) {
+                pool.destroy(it->second);
+                loaded.erase(it);
+            }
+            const auto [it, inserted] = cold.index.try_emplace(std::move(e.key));
+            if (!inserted) live -= it->second.len;
+            it->second = e.ref;
+            live += e.ref.len;
+            // capatul fisierului logic: ce a fost scris dupa snapshot se suprascrie
+            cold.file_bytes = std::max(cold.file_bytes, e.ref.off + e.ref.len);
+        } else {
+            tombstones.insert_or_assign(std::move(e.key), Version{e.record.timestamp_ms, e.record.node_id});
+        }
     }
+    cold.obsolete_bytes = cold.file_bytes - live;
 
     // v2 accepta octeti in plus dupa ultima inregistrare, ca pana acum
-    if (!in.ok || (version == SNAPSHOT_VERSION && !in.data.empty())) {
+    if (st != SnapshotReader::Status::End || (in.version == SNAPSHOT_VERSION && !rest.empty()) ||
+        live > cold.file_bytes) { // inregistrari suprapuse
         destroy_all_records(loaded, pool);
         return false;
     }
@@ -198,8 +283,8 @@ bool SnapshotManager::parse(const std::string_view data, Room& room, PoolAllocat
     room.keys = std::move(loaded);
     room.cold = std::move(cold);
     room.tombstones = std::move(tombstones);
-    room.logged = covered;
-    *watermark = saved_watermark;
+    room.logged = in.covered;
+    *watermark = in.watermark;
     return true;
 }
 
