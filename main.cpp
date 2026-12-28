@@ -126,6 +126,7 @@ int main() {
     cout << "Server pornit (io_uring" << (tls ? ", TLS" : "") << ") pe " << cfg.bind << ":" << cfg.port << "...\n";
     static Watchdog watchdog(db);
     watchdog.start();
+    db.hibernate_idle_rooms();
 
     // replicare CRDT catre SOMNIUM_PEERS (nimic fara peers)
     static Replicator replicator(db.replication_frontier(), db.replication_needed(), cfg, tls);

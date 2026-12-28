@@ -5,7 +5,7 @@ import socket
 import time
 import urllib.request
 
-from common import Server, Client, report, run_with_retry
+from common import Server, Client, report, resp_cmd, run_with_retry, wait_until
 
 THREADS = 4  # scade cu fiecare pas din singlethreadprogress.md, pana la 1
 
@@ -70,8 +70,64 @@ def sec_metrics_on_loop(check):
         srv.cleanup()
 
 
+def sec_idle_room(check):
+    # o camera nefolosita se salveaza pe bucla: nimeni nu asteapta, iar o comanda o tine treaza
+    srv = Server(env_extra={"SOMNIUM_NO_METRICS": "1", "SOMNIUM_SNAPSHOT_DELAY_MS": "1500"}, keep_dir_on_retry=True)
+    try:
+        srv.start()
+        c, other = Client(srv), Client(srv)
+
+        def state(room):
+            return other.cmd("ROOM.INFO", room)[1][1][1]
+
+        def timed(client, *args):
+            t0 = time.time()
+            return client.cmd(*args), time.time() - t0
+
+        for room in ("used", "bad"):
+            c.cmd("ROOM", room)
+            c.cmd("MSET", "k", room, "n", "0")
+        os.mkdir(os.path.join(srv.workdir, "room_bad.bin"))  # rename-ul snapshot-ului esueaza
+        c.cmd("ROOM", "used")
+
+        check("camera nefolosita se salveaza", wait_until(lambda: state("used") == b"hibernating", 25, 0.02))
+        c.s.sendall(resp_cmd("GET", "k"))
+        t0 = time.time()
+        pong, ping_s = timed(other, "PING")
+        got, get_s = c.read_reply(), time.time() - t0
+        check("cat se salveaza: PING din alta camera nu asteapta", pong == ("ok", "PONG") and ping_s < 0.1, ping_s)
+        check("cat se salveaza: GET in camera ei nu asteapta", got == ("bulk", b"used") and get_s < 0.1, (got, get_s))
+        check("comanda o tine treaza", state("used") == b"active")
+        busy = [other.cmd("ROOM.HIBERNATE", "used"), other.cmd("COMPACT")]
+        check("cat se salveaza: ROOM.HIBERNATE si COMPACT refuzate", all(r[0] == "err" for r in busy), busy)
+        check("cat se salveaza: REWRITEAOF asteapta dupa ea", other.cmd("REWRITEAOF")[0] == "ok")
+        c.cmd("SET", "n", "1")
+        check("checkpoint-ul de dupa ea se termina (camera bad esueaza)",
+              wait_until(lambda: b"Rescriere AOF: inactiva" in other.cmd("INFO")[1], 10))
+        time.sleep(0.1)
+        check("...si tot treaza e", state("used") == b"active")
+
+        check("salvare esuata: camera ramane activa", wait_until(
+            lambda: b"Hibernare esuata pentru camera 'bad'" in open(srv._log.name, "rb").read(), 25))
+        check("nefolosita din nou: adoarme", wait_until(lambda: state("used") == b"sleeping", 30))
+        other.cmd("ROOM", "bad")
+        check("salvare esuata: cheile sunt in RAM", other.cmd("GET", "k") == ("bulk", b"bad"))
+
+        srv.proc.kill()
+        srv.proc.communicate()
+        srv.wait_port_free()
+        srv.start()
+        c = Client(srv)
+        c.cmd("ROOM", "used")
+        check("dupa SIGKILL: scrierea din timpul salvarii exista",
+              c.cmd("MGET", "k", "n") == ("array", [("bulk", b"used"), ("bulk", b"1")]))
+    finally:
+        srv.cleanup()
+
+
 if __name__ == "__main__":
     fails = []
     run_with_retry(sec_threads, fails)
     run_with_retry(sec_metrics_on_loop, fails)
+    run_with_retry(sec_idle_room, fails)
     report(fails, "solo")

@@ -5,8 +5,7 @@ Watchdog::Watchdog(Database& database) : db(database), running(false) {}
 
 void Watchdog::start() {
     running = true;
-    // Intretinerea (expirare + hibernare) ramane aici, la ~5s. Sincronizarea
-    // everysec nu mai sta pe acest thread: un snapshot lent nu ii amana fdatasync-ul.
+    // expirarea cheilor, la ~5s
     worker = std::thread([this]() {
         int tick = 0;
         while (running) {
@@ -14,7 +13,6 @@ void Watchdog::start() {
 
             if (running && ++tick % 10 == 0) {
                 db.clean_expired_keys();
-                db.hibernate_inactive_rooms();
             }
         }
     });

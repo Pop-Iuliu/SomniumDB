@@ -29,10 +29,50 @@ void Database::checkpoint_if_due() {
     if (aof.checkpoint_due()) start_checkpoint();
 }
 
+io::Task<std::optional<size_t>> Database::save_room(Room& room) {
+    using Clock = std::chrono::steady_clock;
+    saving_ = true;
+    std::optional<SnapshotImage> image;
+    {
+        std::lock_guard room_lock(room.room_mutex);
+        room.logged = aof.position(); // tot ce are camera in jurnal e deja in starea ei
+        room.imaging = true;
+        room.image = &image.emplace(room.logged);
+    }
+    bool opened = false;
+    for (bool copied = false; !copied;) {
+        const std::chrono::nanoseconds slice = co_await loop_.yield();
+        std::lock_guard room_lock(room.room_mutex);
+        // o felie prea scurta n-ar ajunge din urma o tabela care tot creste: copierea ei s-ar
+        // relua la nesfarsit
+        const auto start = Clock::now();
+        do copied = image->step(room, watermark_);
+        while (!copied && Clock::now() - start < slice);
+        if (copied) {
+            room.image = nullptr;
+            opened = EvictionManager::open(room);
+        }
+    }
+
+    const size_t bytes = image->size();
+    bool saved = false;
+    // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
+    if (opened) saved = co_await SnapshotManager::write_image(loop_, room.name, *image, room.cold.fd, snapshot_delay_ms_);
+
+    std::lock_guard room_lock(room.room_mutex);
+    saving_ = false;
+    room.imaging = false;
+    if (!saved) co_return std::nullopt;
+    EvictionManager::saved(room);
+    // scrierile de dupa imagine sunt cel mai devreme in segmentul ei
+    room.first_uncovered = room.logged > image->position() ? image->position().segment : UINT64_MAX;
+    co_return bytes;
+}
+
 io::Job Database::checkpoint() {
     using namespace std::chrono_literals;
-    using Clock = std::chrono::steady_clock;
     checkpoint_ = true;
+    while (saving_) co_await loop_.sleep(10ms); // o camera nefolosita, pe cale sa adoarma
     bool ok = true;
     uint64_t bytes = 0;
     std::vector<std::shared_ptr<Room>> uncovered;
@@ -45,48 +85,10 @@ io::Job Database::checkpoint() {
     if (uncovered.empty()) co_await loop_.yield(); // nimic nu se sterge in mijlocul comenzii care l-a pornit
 
     for (const std::shared_ptr<Room>& room : uncovered) {
-        std::optional<SnapshotImage> image;
-        bool opened = false;
-        for (bool copied = false; !copied;) {
-            const std::chrono::nanoseconds slice = co_await loop_.yield();
-            std::unique_lock room_lock(room->room_mutex, std::try_to_lock);
-            if (!room_lock) { // ocupata de watchdog (hibernare): bucla nu asteapta I/O
-                co_await loop_.sleep(1ms);
-                continue;
-            }
-            if (!image) {
-                if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) break; // a hibernat intre timp
-                // tot ce are camera in jurnal e deja in starea ei
-                room->logged = aof.position();
-                room->imaging = true;
-                room->image = &image.emplace(room->logged);
-            }
-            // o felie prea scurta n-ar ajunge din urma o tabela care tot creste: copierea ei s-ar
-            // relua la nesfarsit
-            const auto start = Clock::now();
-            do copied = image->step(*room, watermark_);
-            while (!copied && Clock::now() - start < slice);
-            if (copied) {
-                room->image = nullptr;
-                opened = EvictionManager::open(*room);
-            }
-        }
-        if (!image) continue;
-
-        bytes += image->size();
-        bool saved = false;
-        // descriptorul cold ramane deschis: camera nu hiberneaza si nu se compacteaza (imaging)
-        if (opened) saved = co_await SnapshotManager::write_image(loop_, room->name, *image, room->cold.fd, snapshot_delay_ms_);
-
-        std::lock_guard room_lock(room->room_mutex); // imaging: watchdog-ul il tine cel mult o felie
-        room->imaging = false;
-        if (!saved) {
-            ok = false;
-            continue;
-        }
-        EvictionManager::saved(*room);
-        // scrierile de dupa imagine sunt cel mai devreme in segmentul ei
-        room->first_uncovered = room->logged > image->position() ? image->position().segment : UINT64_MAX;
+        if (room->state == RoomState::Sleeping || room->first_uncovered == UINT64_MAX) continue; // a hibernat intre timp
+        const std::optional<size_t> saved = co_await save_room(*room);
+        if (saved) bytes += *saved;
+        else ok = false;
     }
 
     checkpoint_ = false;
