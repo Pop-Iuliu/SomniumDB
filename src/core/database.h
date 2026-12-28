@@ -68,6 +68,14 @@ private:
     // hibernate: false = snapshot esuat, camera ramane activa si citibila.
     const char* activate(Room& room, bool recovery = false);
     bool hibernate(Room& room);
+    // dupa un snapshot reusit: camera doarme pe loc, iar ce tinea in RAM se elibereaza in bucati
+    struct Remains {
+        decltype(Room::keys) keys;
+        decltype(ColdFile::index) cold;
+        decltype(Room::tombstones) tombstones;
+    };
+    Remains put_to_sleep(Room& room); // presupune room_mutex prins
+    bool release(Remains& remains);   // cel mult 1024 de intrari; false = au mai ramas
     std::shared_ptr<Room> replayed_; // camera ultimei inregistrari redate, vezi replay_record
     // creeaza la nevoie si activeaza, luand singur lock-ul camerei;
     // nullptr = camera e activa, altfel raspunsul de eroare
@@ -109,6 +117,11 @@ private:
     io::Job checkpoint();         // de dupa trecerea pe segmentul nou
     uint64_t uncovered_segment(); // cel mai vechi segment cu scrieri neacoperite
     bool checkpoint_ = false;     // in curs; doar thread-ul de comenzi
+    // imaginea unei camere active, apoi snapshot-ul ei, cu comenzile mergand intre timp. O singura
+    // camera odata (saving_), ca o singura imagine sa stea in RAM. Intoarce octetii; nullopt = esec
+    io::Task<std::optional<size_t>> save_room(Room& room);
+    bool saving_ = false;
+    bool idle(const Room& room) const;
 
     // cheia logica: RAM, apoi cold storage (reincarcata in RAM); cheile expirate
     // conteaza ca absente. nullptr = cheia nu exista.
@@ -192,7 +205,8 @@ public:
     // intre comenzi, dupa flush_aof()
     void checkpoint_if_due();
 
-    void hibernate_inactive_rooms();
+    // SOLO-7: la fiecare 5 s adoarme camerele nefolosite de ROOM_IDLE_MS. main() o porneste o data
+    io::Job hibernate_idle_rooms();
     void clean_expired_keys();
     void cleanup_client(int client_fd);
 };

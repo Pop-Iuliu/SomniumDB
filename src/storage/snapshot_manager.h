@@ -52,11 +52,10 @@ public:
     static io::Task<bool> write_image(io::EventLoop& loop, const std::string& room_name, SnapshotImage& image,
                                       int cold_fd, int delay_ms);
 
-    // true = snapshot validat (write+fsync+close+rename) si inregistrarile
-    // eliberate. false = persistenta a esuat: inregistrarile raman in RAM.
+    // pe loc, pentru ROOM.HIBERNATE: true = snapshot validat (write+fsync+close+rename)
     // Starea camerei o gestioneaza apelantul (Database), care a sincronizat deja fisierul
     // cold. delay_ms: intarziere de test inainte de scriere (SOMNIUM_SNAPSHOT_DELAY_MS).
-    static bool hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, uint64_t watermark, int delay_ms);
+    static bool hibernate_room(const Room& room, uint64_t watermark, int delay_ms);
 };
 
 // PER-11: imaginea unei camere active, copiata in felii intre comenzi, sub lock-ul ei. Pozitia

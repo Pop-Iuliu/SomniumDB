@@ -4,6 +4,7 @@
 #include "database.h"
 #include "../server/metrics.h"
 #include <algorithm>
+#include <utility>
 
 std::shared_ptr<Room> Database::find_room(const std::string& name, const bool create) {
     {
@@ -22,6 +23,7 @@ std::shared_ptr<Room> Database::find_room(const std::string& name, const bool cr
 
 const char* Database::activate(Room& room, const bool recovery) {
     room.last_access_time = get_current_time_ms();
+    if (room.state == RoomState::Hibernating) room.state = RoomState::Active; // se salva, dar e iar folosita
     if (room.state == RoomState::Active) return nullptr;
     if (room.unreadable) return SNAPSHOT_UNREADABLE;
 
@@ -86,26 +88,41 @@ bool Database::hibernate(Room& room) {
     if (room.state == RoomState::Sleeping) return true;
 
     room.state = RoomState::Hibernating;
-    const size_t resident = room.keys.size();
-    const size_t cost = room.keys_cost();
-    if (!EvictionManager::sync(room) ||
-        !SnapshotManager::hibernate_room(room, record_pool, watermark_, snapshot_delay_ms_)) {
+    if (!EvictionManager::sync(room) || !SnapshotManager::hibernate_room(room, watermark_, snapshot_delay_ms_)) {
         room.state = RoomState::Active;
         return false;
     }
-    EvictionManager::close(room);
     EvictionManager::saved(room);
     room.first_uncovered = UINT64_MAX;
+    Remains remains = put_to_sleep(room);
+    while (!release(remains)) {}
+    return true;
+}
+
+Database::Remains Database::put_to_sleep(Room& room) {
+    EvictionManager::close(room);
     global_metrics.tombstones.fetch_sub(room.tombstones.size(), std::memory_order_relaxed);
     global_metrics.cold_file_bytes.fetch_sub(room.cold.file_bytes, std::memory_order_relaxed);
     global_metrics.cold_obsolete_bytes.fetch_sub(room.cold.obsolete_bytes, std::memory_order_relaxed);
+    global_metrics.keys_in_ram.fetch_sub(room.keys.size(), std::memory_order_relaxed);
+    room.charge(-static_cast<long long>(room.bytes));
+    Remains remains{std::exchange(room.keys, {}), std::move(room.cold.index), std::exchange(room.tombstones, {})};
     room.cold = {};
-    room.tombstones = {};
-    global_metrics.keys_in_ram.fetch_sub(resident, std::memory_order_relaxed);
-    room.charge(-static_cast<long long>(cost));
     room.state = RoomState::Sleeping;
     active_rooms.fetch_sub(1);
-    return true;
+    return remains;
+}
+
+bool Database::release(Remains& remains) {
+    size_t left = 1024;
+    for (; left > 0 && !remains.keys.empty(); --left) {
+        const auto it = remains.keys.begin();
+        record_pool.destroy(it->second);
+        remains.keys.erase(it);
+    }
+    for (; left > 0 && !remains.cold.empty(); --left) remains.cold.erase(remains.cold.begin());
+    for (; left > 0 && !remains.tombstones.empty(); --left) remains.tombstones.erase(remains.tombstones.begin());
+    return left > 0;
 }
 
 const char* Database::wake_room(const std::string& name) {
@@ -184,7 +201,7 @@ std::string Database::handle_room_admin(const std::string& command, const std::v
 
 // COMPACT: fiecare camera activa cu fisier cold; octetii recuperati in total
 std::string Database::handle_compact() {
-    if (checkpoint_) return "-ERR checkpoint in progress, try again later\r\n"; // vezi Room::imaging
+    if (saving_) return "-ERR checkpoint in progress, try again later\r\n"; // vezi Room::imaging
     long long total = 0;
     bool ok = true;
     std::shared_lock rooms_lock(rooms_mutex);
@@ -197,32 +214,48 @@ std::string Database::handle_compact() {
     return ok ? ":" + std::to_string(total) + "\r\n" : "-ERR compaction failed, previous cold file kept\r\n";
 }
 
-void Database::hibernate_inactive_rooms() {
-    std::vector<std::shared_ptr<Room>> candidates;
-    const long long now = get_current_time_ms();
+bool Database::idle(const Room& room) const {
+    return room.state == RoomState::Active && room.name != "default" &&
+           get_current_time_ms() - room.last_access_time > ROOM_IDLE_MS;
+}
 
-    {
-        std::shared_lock shared_rooms_lock(rooms_mutex);
-        for (const auto& [room_name, room] : rooms) {
-            if (room->state == RoomState::Active && room_name != "default" &&
-                now - room->last_access_time > ROOM_IDLE_MS) {
-                candidates.push_back(room);
+io::Job Database::hibernate_idle_rooms() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    for (;;) {
+        co_await loop_.sleep(5s);
+        std::vector<std::shared_ptr<Room>> candidates;
+        {
+            std::shared_lock rooms_lock(rooms_mutex);
+            for (const auto& [name, room] : rooms) {
+                if (idle(*room)) candidates.push_back(room);
             }
         }
-    }
-    // lock-ul global e liber de aici: I/O-ul de snapshot blocheaza doar camera respectiva
-
-    for (const std::shared_ptr<Room>& room : candidates) {
-        std::lock_guard room_lock(room->room_mutex);
-
-        // re-verificam sub lock: o comanda poate a ajuns la camera intre timp
-        if (room->state != RoomState::Active || get_current_time_ms() - room->last_access_time <= ROOM_IDLE_MS ||
-            room->imaging) {
-            continue;
-        }
-        if (!hibernate(*room)) {
-            printf("Hibernare esuata pentru camera '%s': persistenta nereusita, camera ramane activa.\n",
-                   room->name.c_str());
+        for (const std::shared_ptr<Room>& room : candidates) {
+            if (checkpoint_) break;     // la tura urmatoare
+            if (!idle(*room)) continue; // folosita sau adormita cat se salva alta
+            room->state = RoomState::Hibernating;
+            const std::optional<size_t> saved = co_await save_room(*room);
+            if (!saved) {
+                printf("Hibernare esuata pentru camera '%s': persistenta nereusita, camera ramane activa.\n",
+                       room->name.c_str());
+            }
+            Remains remains;
+            {
+                std::lock_guard room_lock(room->room_mutex);
+                if (room->state != RoomState::Hibernating) continue; // activate(): a venit o comanda
+                if (!saved) {
+                    room->state = RoomState::Active;
+                    continue;
+                }
+                remains = put_to_sleep(*room);
+            }
+            for (bool released = false; !released;) {
+                const std::chrono::nanoseconds slice = co_await loop_.yield();
+                const auto start = Clock::now();
+                do released = release(remains);
+                while (!released && Clock::now() - start < slice);
+            }
         }
     }
 }

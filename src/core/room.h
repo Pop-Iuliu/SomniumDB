@@ -12,8 +12,8 @@
 //
 // Contract de lock-uri si ownership:
 //   - `keys`, `cold`, `tombstones` si orice tranzitie de stare se ating doar sub room_mutex; sub
-//     lock starea e mereu Sleeping sau Active (Loading/Hibernating sunt
-//     vizibile doar cititorilor fara lock, ex. ROOM.INFO in timpul I/O-ului)
+//     lock starea nu e niciodata Loading. Hibernating: o camera nefolosita se
+//     salveaza; prima comanda pentru ea o face la loc Active si nu asteapta
 //   - `state` si `last_access_time` sunt atomice: watchdog-ul si inspectia
 //     le citesc fara sa astepte dupa I/O-ul de snapshot al camerei
 //   - ordinea: rooms_mutex inaintea room_mutex, niciodata invers

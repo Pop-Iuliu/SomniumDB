@@ -389,8 +389,7 @@ io::Task<bool> SnapshotManager::write_image(io::EventLoop& loop, const std::stri
     co_return saved;
 }
 
-bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& pool, const uint64_t watermark,
-                                     const int delay_ms) {
+bool SnapshotManager::hibernate_room(const Room& room, const uint64_t watermark, const int delay_ms) {
     // testele vad ca nimic altceva nu asteapta dupa snapshot
     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     SnapshotFile file(room.name);
@@ -409,8 +408,5 @@ bool SnapshotManager::hibernate_room(Room& room, PoolAllocator<Record, 1024>& po
     put(room.cold.index);
     put(room.tombstones);
     file.write(buf);
-    if (!file.commit()) return false;
-
-    destroy_all_records(room.keys, pool);
-    return true;
+    return file.commit();
 }
