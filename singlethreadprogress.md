@@ -308,7 +308,7 @@ Dependencies point one way: commands use `Database`, which owns `Checkpointer`, 
 
 ### SOLO-10: Replicate from the event loop
 
-**Why:** the last threads. Needs decision D3.
+**Why:** the last threads.
 
 **Do:**
 1. Each worker becomes one coroutine per peer, with a `co_await` at every wait: the pause between batches, connect, the TLS handshake, send, receive. Sockets stay non-blocking, and every wait keeps the 2 s limit of today.
@@ -421,13 +421,13 @@ public:
 
 ## Decisions
 
-D2 (2026-12-25), D1 (2026-12-26) and D4 (2026-12-28) are decided. D3 is a proposal, not confirmed yet.
+All decided: D2 (2026-12-25), D1 (2026-12-26), D3 and D4 (2026-12-28).
 
 | # | Question | Proposal | Alternative | Needed by |
 | --- | --- | --- | --- | --- |
 | D1 | May the kernel use its own workers for our disk operations? | **Decided: yes.** They run no code of ours, and touch only the file and the buffer handed to them (rule 3) | No: every `fdatasync` runs on the loop, and all clients wait for the disk once per second | SOLO-5 |
 | D2 | Does replication move to the loop too, at the cost given in SOLO-10? | **Decided: yes**, because one thread is the goal. If the write rate of replicated nodes matters, the first item under Deferred is the way to win some of it back | Keep one I/O thread per peer. All later steps still work, but a mutex and a few atomics stay, and "one thread" holds only without peers | SOLO-10 |
-| D3 | How is a peer given by host name looked up? The lookup blocks | Only when there is no address yet or the last connection failed, limited to about 1 s. Numeric addresses never block | Accept only numeric addresses in `SOMNIUM_PEERS`, which breaks existing setups | SOLO-10 |
+| D3 | How is a peer given by host name looked up? The lookup blocks | **Decided:** only when there is no address yet or the last connection failed, limited to about 1 s. Numeric addresses never block | Accept only numeric addresses in `SOMNIUM_PEERS`, which breaks existing setups | SOLO-10 |
 | D4 | Does an explicit `ROOM.HIBERNATE` still block until the room is on disk? | **Decided: yes**, as today: `+OK` means that it is saved | Pause only the client that asked. It needs commands that can wait, see Deferred | SOLO-7 |
 
 ## Deferred

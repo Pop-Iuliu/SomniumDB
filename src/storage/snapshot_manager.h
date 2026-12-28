@@ -9,7 +9,7 @@
 #include "../core/room.h"
 #include "../io/task.h"
 
-namespace io { class EventLoop; }
+namespace io { class EventLoop; class Pace; }
 
 // Snapshot-ul unei camere e un checkpoint: spune pana unde acopera jurnalul, deci pornirea
 // sare inregistrarile de dinainte si nu incarca o camera adormita. Format (v3), intregi
@@ -48,7 +48,7 @@ public:
     uint64_t keys = 0, cold = 0, tombstones = 0; // cate au ramas de citit
 };
 
-// SOLO-9: un snapshot citit in ferestre de 1 MB, dupa ce a fost verificat tot. Fisierul ramane
+// SOLO-9: un snapshot citit in ferestre de 256 KB, dupa ce a fost verificat tot. Fisierul ramane
 // deschis, deci un checkpoint care il inlocuieste nu schimba nimic.
 class SnapshotStream {
 public:
@@ -56,21 +56,20 @@ public:
     ~SnapshotStream();
     SnapshotStream(const SnapshotStream&) = delete;
 
-    bool valid() const { return valid_; }
+    io::Task<bool> verify(io::EventLoop& loop, io::Pace& pace); // intai; false = lipseste sau e corupt
     const SnapshotReader& header() const { return reader_; }
-    SnapshotReader::Status next(SnapshotReader::Entry* out); // niciodata NeedMore
+    SnapshotReader::Status next(SnapshotReader::Entry* out) { return reader_.next(window_, out); }
+    // dupa NeedMore: prelungeste fereastra; false = capatul fisierului sau o eroare
+    io::Task<bool> fill(io::EventLoop& loop);
 
 private:
-    bool rewind(); // la prima intrare
-    bool fill();   // prelungeste fereastra; false = capatul fisierului sau o eroare
-    bool verify();
+    io::Task<bool> rewind(io::EventLoop& loop); // la prima intrare
 
     int fd_ = -1;
     uint64_t size_ = 0, offset_ = 0; // cat din fisier e de citit, cat s-a citit
     std::string buf_;
     std::string_view window_;
     SnapshotReader reader_;
-    bool valid_ = false;
 };
 
 class SnapshotManager {

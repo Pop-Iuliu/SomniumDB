@@ -201,6 +201,7 @@ public:
     // versiunea pana la care toate scrierile locale sunt deja in AOF (pentru REPLFRONTIER)
     const std::atomic<uint64_t>& replication_frontier() const { return frontier_; }
     std::atomic<uint64_t>& replication_needed() { return aof.peers_need; }
+    std::vector<std::string> room_names();
 
     // porneste un checkpoint cand jurnalul a crescut destul; bucla de evenimente il cheama
     // intre comenzi, dupa flush_aof()

@@ -112,63 +112,74 @@ SnapshotReader::Status SnapshotReader::next(std::string_view& data, Entry* out) 
 }
 
 SnapshotStream::SnapshotStream(const std::string& room_name)
-    : fd_(::open(snapshot_path(room_name).c_str(), O_RDONLY | O_CLOEXEC)) {
-    struct stat sb{};
-    if (fd_ < 0 || ::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode)) return;
-    size_ = static_cast<uint64_t>(sb.st_size);
-    valid_ = rewind() && verify() && rewind();
-}
+    : fd_(::open(snapshot_path(room_name).c_str(), O_RDONLY | O_CLOEXEC)) {}
 
 SnapshotStream::~SnapshotStream() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-bool SnapshotStream::rewind() {
+io::Task<bool> SnapshotStream::rewind(io::EventLoop& loop) {
     offset_ = 0;
     window_ = {};
     reader_ = {};
-    return fill() && reader_.header(window_) == SnapshotReader::Status::Complete;
+    const bool filled = co_await fill(loop);
+    co_return filled && reader_.header(window_) == SnapshotReader::Status::Complete;
 }
 
-bool SnapshotStream::fill() {
+io::Task<bool> SnapshotStream::fill(io::EventLoop& loop) {
     buf_.erase(0, buf_.size() - window_.size());
     const size_t kept = buf_.size();
     // o intrare mai mare decat fereastra: se dubleaza pana incape
-    const size_t more = std::min<uint64_t>(std::max<size_t>(1 << 20, kept), size_ - offset_);
+    const size_t more = std::min<uint64_t>(std::max(io::Pace::kStep, kept), size_ - offset_);
     buf_.resize(kept + more);
-    const bool ok = more > 0 && fsutil::pread_all(fd_, buf_.data() + kept, more, static_cast<off_t>(offset_));
+    const bool ok = co_await io::read_all(loop, fd_, buf_.data() + kept, more, offset_);
     offset_ += more;
     window_ = buf_;
-    return ok;
+    co_return ok && more > 0;
 }
 
-SnapshotReader::Status SnapshotStream::next(SnapshotReader::Entry* out) {
-    SnapshotReader::Status st;
-    while ((st = reader_.next(window_, out)) == SnapshotReader::Status::NeedMore) {
-        if (!fill()) return SnapshotReader::Status::Malformed;
-    }
-    return st;
-}
+io::Task<bool> SnapshotStream::verify(io::EventLoop& loop, io::Pace& pace) {
+    struct stat sb{};
+    if (fd_ < 0 || ::fstat(fd_, &sb) != 0 || !S_ISREG(sb.st_mode)) co_return false;
+    size_ = static_cast<uint64_t>(sb.st_size);
+    bool ok = co_await rewind(loop);
+    if (!ok) co_return false;
 
-bool SnapshotStream::verify() {
     if (reader_.version != SNAPSHOT_VERSION) { // fara suma: macar se citeste pana la capat
         SnapshotReader::Entry e;
         SnapshotReader::Status st;
-        while ((st = next(&e)) == SnapshotReader::Status::Complete) {}
-        return st == SnapshotReader::Status::End;
+        while ((st = next(&e)) != SnapshotReader::Status::End) {
+            if (st == SnapshotReader::Status::Malformed) co_return false;
+            if (st == SnapshotReader::Status::NeedMore) {
+                ok = co_await fill(loop);
+                if (!ok) co_return false;
+            } else if (pace.due(e.key.size() + e.record.value.size())) {
+                const std::chrono::nanoseconds slice = co_await loop.yield();
+                pace.begin(slice);
+            }
+        }
+    } else {
+        uint64_t expected = 0;
+        if (size_ < sizeof(expected)) co_return false;
+        size_ -= sizeof(expected); // de aici, doar intrarile
+        ok = co_await io::read_all(loop, fd_, reinterpret_cast<char*>(&expected), sizeof(expected), size_);
+        if (!ok) co_return false;
+        uint64_t sum = SnapshotManager::checksum({});
+        offset_ = 0;
+        do {
+            window_ = {};
+            ok = co_await fill(loop);
+            if (!ok) co_return false;
+            sum = SnapshotManager::checksum(window_, sum);
+            if (pace.due(window_.size())) {
+                const std::chrono::nanoseconds slice = co_await loop.yield();
+                pace.begin(slice);
+            }
+        } while (offset_ < size_);
+        if (sum != expected) co_return false;
     }
-    uint64_t expected = 0;
-    if (size_ < sizeof(expected)) return false;
-    size_ -= sizeof(expected); // de aici, doar intrarile
-    if (!fsutil::pread_all(fd_, reinterpret_cast<char*>(&expected), sizeof(expected), static_cast<off_t>(size_))) return false;
-    uint64_t sum = SnapshotManager::checksum({});
-    offset_ = 0;
-    do {
-        window_ = {};
-        if (!fill()) return false;
-        sum = SnapshotManager::checksum(window_, sum);
-    } while (offset_ < size_);
-    return sum == expected;
+    ok = co_await rewind(loop);
+    co_return ok;
 }
 
 uint64_t SnapshotManager::checksum(const std::string_view data, uint64_t h) {

@@ -10,6 +10,9 @@
 #include "../core/pool_allocator.h"
 #include "../core/room.h"
 #include "../utils/count_min_sketch.h"
+#include "../io/task.h"
+
+namespace io { class EventLoop; }
 
 // Cold storage: inregistrarile evict-uite (valoare, expirare absoluta,
 // versiune CRDT) stau in fisierul append-only al camerei, room_<nume>.<generatie>.cold,
@@ -74,7 +77,8 @@ public:
     // resincronizarea unui peer: fisierul numit de un snapshot, doar pentru citire, si o
     // inregistrare din el. Nu ating camera
     static int open_file(const std::string& room_name, uint64_t generation); // -1 = nu se poate
-    static std::optional<Record> read(int fd, const ColdFile::Ref& ref);     // nullopt = citire esuata
+    // nullopt = citire esuata
+    static io::Task<std::optional<Record>> read(io::EventLoop& loop, int fd, ColdFile::Ref ref);
 
 private:
     CountMinSketch cms;
