@@ -172,19 +172,14 @@ std::optional<Record> EvictionManager::take(Room& room, const std::string& key) 
     return r;
 }
 
-bool EvictionManager::for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn) {
-    const ColdFile& c = room.cold;
-    if (c.index.empty()) return true;
-    const int fd = c.fd >= 0 ? c.fd : ::open(cold_path(room.name, c.generation).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    bool ok = fd >= 0;
-    std::string raw;
-    for (auto it = c.index.begin(); ok && it != c.index.end(); ++it) {
-        raw.resize(it->second.len);
-        ok = fsutil::pread_all(fd, raw.data(), raw.size(), static_cast<off_t>(it->second.off));
-        if (ok) fn(it->first, decode(raw));
-    }
-    if (fd >= 0 && fd != c.fd) ::close(fd);
-    return ok;
+int EvictionManager::open_file(const std::string& room_name, const uint64_t generation) {
+    return ::open(cold_path(room_name, generation).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+std::optional<Record> EvictionManager::read(const int fd, const ColdFile::Ref& ref) {
+    std::string raw(ref.len, '\0');
+    if (!fsutil::pread_all(fd, raw.data(), raw.size(), static_cast<off_t>(ref.off))) return std::nullopt;
+    return decode(raw);
 }
 
 long long EvictionManager::compact(Room& room, const long long now_ms) {

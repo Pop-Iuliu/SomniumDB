@@ -26,6 +26,53 @@ namespace io { class EventLoop; }
 // se citesc in continuare: nu acopera nimic din jurnal si nu au chei cold.
 class SnapshotImage;
 
+// Citirea formatului, bucata cu bucata: `data` e o fereastra din fisier, din care se scoate ce
+// s-a citit. NeedMore: fereastra se termina in mijlocul unei intrari si ramane neatinsa.
+class SnapshotReader {
+public:
+    enum class Status { Complete, NeedMore, Malformed, End };
+    struct Entry {
+        enum class Kind { Key, Cold, Tombstone } kind = Kind::Key;
+        std::string key;
+        Record record;       // Key; la Tombstone, doar versiunea
+        ColdFile::Ref ref{}; // Cold
+    };
+
+    Status header(std::string_view& data); // intai, o singura data
+    Status next(std::string_view& data, Entry* out);
+
+    // din header; vechile formate (v1, v2) au doar inregistrari
+    uint32_t version = 1;
+    LogPosition covered;
+    uint64_t watermark = 0, generation = 0;
+    uint64_t keys = 0, cold = 0, tombstones = 0; // cate au ramas de citit
+};
+
+// SOLO-9: un snapshot citit in ferestre de 1 MB, dupa ce a fost verificat tot. Fisierul ramane
+// deschis, deci un checkpoint care il inlocuieste nu schimba nimic.
+class SnapshotStream {
+public:
+    explicit SnapshotStream(const std::string& room_name);
+    ~SnapshotStream();
+    SnapshotStream(const SnapshotStream&) = delete;
+
+    bool valid() const { return valid_; }
+    const SnapshotReader& header() const { return reader_; }
+    SnapshotReader::Status next(SnapshotReader::Entry* out); // niciodata NeedMore
+
+private:
+    bool rewind(); // la prima intrare
+    bool fill();   // prelungeste fereastra; false = capatul fisierului sau o eroare
+    bool verify();
+
+    int fd_ = -1;
+    uint64_t size_ = 0, offset_ = 0; // cat din fisier e de citit, cat s-a citit
+    std::string buf_;
+    std::string_view window_;
+    SnapshotReader reader_;
+    bool valid_ = false;
+};
+
 class SnapshotManager {
 public:
     enum class Wake { Loaded, Missing, Unreadable };

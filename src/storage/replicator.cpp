@@ -214,48 +214,56 @@ bool Replicator::resync(Peer& peer) {
     return true;
 }
 
-// ponytail: snapshot-ul intreg in RAM, recitit la fiecare ROOM refuzat (peer-ul are 3 camere
-// active); citire in flux daca o camera mare conteaza
+// Snapshot-ul si fisierul lui cold se citesc in flux: in RAM sta cel mult un batch. O cheie care
+// apare de mai multe ori (SnapshotImage) pleaca de fiecare data, iar peer-ul pastreaza versiunea noua.
 bool Replicator::ship_room(Peer& peer) {
     const std::string name = peer.unsent.back();
-    PoolAllocator<Record, 1024> pool;
+    // intai ROOM: un refuz (peer-ul are 3 camere active) costa un drum, nu o citire a camerei
+    bool alive = select_room(peer, name);
+    bool accepted = peer.room == name, whole = false;
     LogPosition covered;
-    bool alive = true, accepted = true, whole = false;
     // generatia cold numita de snapshot poate fi stearsa inainte sa o deschidem: atunci exista
     // deja un snapshot mai nou, deci camera se citeste inca o data
     for (int attempt = 0; attempt < 2 && alive && accepted && !whole; ++attempt) {
-        Room room(name);
-        uint64_t watermark = 0;
-        const SnapshotManager::Wake wake = SnapshotManager::wakeup_room(room, pool, &watermark);
+        SnapshotStream in(name);
+        if (!in.valid()) continue;
+        covered = in.header().covered;
+        const int cold = in.header().cold ? EvictionManager::open_file(name, in.header().generation) : -1;
+        if (in.header().cold && cold < 0) continue;
+
         std::string out;
         size_t expected = 0;
         const auto flush = [&] {
             size_t acked = 0;
-            if (alive && accepted && expected > 0) {
+            if (expected > 0) {
                 alive = deliver_to(peer, name, out, expected, &acked);
                 accepted = acked == expected;
             }
             out.clear();
             expected = 0;
         };
-        const auto send = [&](const std::vector<std::string>& command) {
-            out += encode(command);
+        using Entry = SnapshotReader::Entry;
+        using Status = SnapshotReader::Status;
+        Entry e;
+        Status st = Status::Complete;
+        while (alive && accepted && (st = in.next(&e)) == Status::Complete) {
+            if (e.kind == Entry::Kind::Cold) {
+                std::optional<Record> r = EvictionManager::read(cold, e.ref);
+                if (!r) break;
+                e.record = std::move(*r);
+            }
+            const Record& r = e.record;
+            if (r.node_id != node_id_) continue;
+            const std::string ts = std::to_string(r.timestamp_ms), node = std::to_string(r.node_id);
+            out += e.kind == Entry::Kind::Tombstone
+                       ? encode({"CRDTDEL", e.key, ts, node})
+                       : encode({"CRDTMERGE", e.key, r.value, ts, node, std::to_string(r.expire_at)});
             ++expected;
             if (out.size() >= kMaxBatchBytes) flush();
-        };
-        const auto emit = [&](const std::string& key, const Record& r) {
-            if (!alive || !accepted || r.node_id != node_id_) return;
-            send({"CRDTMERGE", key, r.value, std::to_string(r.timestamp_ms), std::to_string(r.node_id),
-                  std::to_string(r.expire_at)});
-        };
-        for (const auto& [key, r] : room.keys) emit(key, *r);
-        whole = wake != SnapshotManager::Wake::Unreadable && EvictionManager::for_each(room, emit);
-        for (const auto& [key, v] : room.tombstones) {
-            if (v.node == node_id_) send({"CRDTDEL", key, std::to_string(v.ts), std::to_string(v.node)});
         }
-        flush();
-        for (const auto& [key, r] : room.keys) pool.destroy(r);
-        covered = room.logged;
+        if (alive && accepted) flush();
+        whole = st == Status::End;
+        if (cold >= 0) ::close(cold);
     }
     if (!alive) {
         disconnect(peer);
@@ -450,13 +458,16 @@ bool Replicator::authenticate(Peer& peer) {
 bool Replicator::deliver_to(Peer& peer, const std::string& room, const std::string& out, const size_t expected,
                             size_t* acked) {
     *acked = 0;
-    if (room != peer.room) {
-        size_t ok = 0;
-        const bool alive = deliver(peer, encode({"ROOM", room}), 1, &ok);
-        peer.room = alive && ok == 1 ? room : "";
-        if (!alive) return false;
-    }
+    if (!select_room(peer, room)) return false;
     return peer.room != room || deliver(peer, out, expected, acked);
+}
+
+bool Replicator::select_room(Peer& peer, const std::string& room) {
+    if (room == peer.room) return true;
+    size_t ok = 0;
+    const bool alive = deliver(peer, encode({"ROOM", room}), 1, &ok);
+    peer.room = alive && ok == 1 ? room : "";
+    return alive;
 }
 
 bool Replicator::deliver(Peer& peer, const std::string& out, const size_t expected, size_t* acked) {

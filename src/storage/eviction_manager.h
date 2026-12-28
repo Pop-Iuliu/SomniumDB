@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -72,9 +71,10 @@ public:
     static void saved(Room& room);
     void loaded(const Room& room);
 
-    // fiecare cheie din cold storage-ul camerei, cu inregistrarea ei (resincronizarea unui peer);
-    // false = o citire a esuat. Nu schimba camera: merge si pe una adormita, si in copilul fork-ului
-    static bool for_each(const Room& room, const std::function<void(const std::string& key, const Record&)>& fn);
+    // resincronizarea unui peer: fisierul numit de un snapshot, doar pentru citire, si o
+    // inregistrare din el. Nu ating camera
+    static int open_file(const std::string& room_name, uint64_t generation); // -1 = nu se poate
+    static std::optional<Record> read(int fd, const ColdFile::Ref& ref);     // nullopt = citire esuata
 
 private:
     CountMinSketch cms;

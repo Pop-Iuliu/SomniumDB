@@ -1258,6 +1258,40 @@ def sec_resync_from_snapshots(check):
         b.cleanup()
 
 
+def sec_resync_memory(check):
+    # SOLO-9: camera pleaca la peer in flux; inainte, sursa o incarca toata in RAM
+    # (backlog 1: totul vine din snapshot, iar sursa nu reciteste jurnalul la restart)
+    a, b = pair(SOMNIUM_REPL_BACKLOG_BYTES="1", SOMNIUM_AOF_REWRITE_MIN_BYTES="1000000000")
+    a.env_extra["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "") + ":quarantine_size_mb=1"
+    n, value = 20000, b"v" * 10000  # 200 MB
+
+    def peak():
+        with open(f"/proc/{a.proc.pid}/status") as f:
+            return int(next(ln for ln in f if ln.startswith("VmHWM")).split()[1]) >> 10
+
+    try:
+        a.start()
+        ca = Client(a)
+        ca.cmd("ROOM", "big")
+        for i in range(0, n, 500):
+            pipeline(ca, [("SET", f"k{k}", value) for k in range(i, i + 500)])
+        got = ca.cmd("ROOM.HIBERNATE", "big")
+        check("SOLO-9: pregatire", got == ("ok", "OK"), got)
+        rewrite(ca)
+        kill_restart(a)
+        before = peak()
+        b.start()
+        cb = Client(b)
+        cb.cmd("ROOM", "big")
+        check("SOLO-9: camera de 200 MB ajunge la peer", wait_until(
+            lambda: cb.cmd("EXISTS", *[f"k{k}" for k in range(0, n, 100)]) == ("int", n // 100), timeout=60))
+        grown = peak() - before
+        check("SOLO-9: sursa creste cu mai putin de 32 MB", grown < 32, f"{grown} MB")
+    finally:
+        a.cleanup()
+        b.cleanup()
+
+
 def sec_resync_bad_rooms(check):
     a, b = pair(SOMNIUM_MAX_KEYS="1")
     try:
@@ -1417,6 +1451,7 @@ if __name__ == "__main__":
     run_with_retry(sec_backlog, fails)
     run_with_retry(sec_backlog_limit, fails)
     run_with_retry(sec_resync_from_snapshots, fails)
+    run_with_retry(sec_resync_memory, fails)
     run_with_retry(sec_resync_bad_rooms, fails)
     run_with_retry(sec_old_formats, fails)
     run_with_retry(sec_huge_clock_offset, fails)
