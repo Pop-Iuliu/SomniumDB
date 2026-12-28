@@ -45,8 +45,6 @@ add_executable(Redis main.cpp
         src/server/exporter.cpp
         src/server/server.h
         src/server/server.cpp
-        src/server/watchdog.h
-        src/server/watchdog.cpp
         src/storage/aof_manager.h
         src/storage/aof_manager.cpp
         src/storage/fs_util.h
